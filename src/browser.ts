@@ -1,31 +1,23 @@
+import { active as checkActive } from "./session";
 import { site, secure, Problem, check, type Login } from "./model";
 import { request, store } from "./kitshn";
+declare const KITPASS_STRONG: boolean;
+declare const KITPASS_CARD_MODE: boolean;
 declare const KITPASS_ORIGIN: string;
 export const extension = location.protocol === "chrome-extension:";
 export const popup = extension && !location.search;
 export const server = extension ? KITPASS_ORIGIN : location.origin;
+export const signIn =
+  server + (KITPASS_STRONG ? "/_kitshn/login/passkey" : "/_kitshn/login");
 export const sync = store(async (write) => {
-  if (!extension) return request(server, write);
+  checkActive();
+  if (!extension)
+    return request(server, write, undefined, KITPASS_CARD_MODE, KITPASS_STRONG);
   const result = await chrome.runtime.sendMessage({ type: "sync", write });
   check(result, "Open the Kitshn site, sign in, and retry.");
   return result;
 });
 
-export const timeout = 300_000;
-export async function remember(key: string) {
-  if (!extension) return;
-  const until = Date.now() + timeout;
-  await chrome.storage.session.set({ session: { key, until } });
-  await chrome.alarms.create("lock", { when: until });
-}
-export async function resume() {
-  if (!extension) return;
-  const { session } = await chrome.storage.session.get<{
-    session?: { key: string; until: number };
-  }>("session");
-  if (session && session.until > Date.now()) return session.key as string;
-  if (session) await chrome.storage.session.remove("session");
-}
 export async function target() {
   if (!popup) return;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -42,47 +34,61 @@ function form(origin: string, fill?: { username: string; password: string }) {
   if (window !== window.top || location.origin !== origin || !isSecureContext)
     return;
   const visible = (field: HTMLInputElement) =>
-    !field.disabled &&
+    !field.matches(":disabled") &&
     !field.readOnly &&
     field.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
     field.getBoundingClientRect().width > 4 &&
     field.getBoundingClientRect().height > 4;
-  const passwords = Array.from(
-    document.querySelectorAll<HTMLInputElement>('input[type="password"]'),
-  ).filter(visible);
-  if (passwords.length !== 1) return;
-  const password = passwords[0];
-  const owner = password.form;
-  const safe = () =>
-    !owner ||
-    (owner.method === "post" &&
-      new URL(owner.action, location.href).origin === origin &&
-      Array.from(owner.elements).every(
-        (button) =>
-          (!button.hasAttribute("formaction") ||
-            new URL(button.getAttribute("formaction")!, location.href)
-              .origin === origin) &&
-          (!button.hasAttribute("formmethod") ||
-            button.getAttribute("formmethod")?.toLowerCase() === "post"),
-      ));
-  if (!safe() || (fill && password.autocomplete === "new-password")) return;
-  const candidates = Array.from(document.querySelectorAll("input")).filter(
-    (i) =>
-      i.form === owner &&
-      ["text", "email", "tel"].includes(i.type) &&
-      visible(i),
-  );
-  const username =
-    candidates.find(
-      (i) => i.autocomplete === "username" || i.type === "email",
-    ) ??
-    candidates
-      .filter(
-        (i) =>
-          i.compareDocumentPosition(password) &
-          Node.DOCUMENT_POSITION_FOLLOWING,
+  const hasToken = (input: HTMLInputElement, value: string) =>
+    input.autocomplete.toLowerCase().split(/\s+/).includes(value);
+  // Resolve submit overrides against the document base, just as the browser does.
+  function inspect() {
+    const inputs = Array.from(document.querySelectorAll("input"));
+    const passwords = inputs.filter((i) => i.type === "password" && visible(i));
+    if (passwords.length !== 1) return;
+    const password = passwords[0],
+      owner = password.form;
+    if (
+      !owner ||
+      owner.method !== "post" ||
+      (fill && hasToken(password, "new-password"))
+    )
+      return;
+    const local = (action: string) => {
+      const url = new URL(action || location.href, document.baseURI);
+      return url.origin === origin && !url.username && !url.password;
+    };
+    if (typeof owner.action !== "string" || !local(owner.action)) return;
+    for (const button of document.querySelectorAll("input,button")) {
+      if (
+        !(
+          button instanceof HTMLButtonElement ||
+          button instanceof HTMLInputElement
+        ) ||
+        button.form !== owner
       )
-      .at(-1);
+        continue;
+      if (
+        (button.hasAttribute("formaction") && !local(button.formAction)) ||
+        (button.hasAttribute("formmethod") && button.formMethod !== "post")
+      )
+        return;
+    }
+    const fields = inputs.filter(
+      (i) =>
+        i.form === owner &&
+        ["text", "email", "tel"].includes(i.type) &&
+        visible(i) &&
+        !hasToken(i, "one-time-code"),
+    );
+    const marked = fields.filter((i) => hasToken(i, "username"));
+    const candidates = marked.length ? marked : fields;
+    if (candidates.length > 1) return;
+    return { password, username: candidates[0] };
+  }
+  const match = inspect();
+  if (!match) return;
+  const { password, username } = match;
   if (!fill)
     return { username: username?.value ?? "", password: password.value };
   function set(field: HTMLInputElement, value: string) {
@@ -94,12 +100,11 @@ function form(origin: string, fill?: { username: string; password: string }) {
     field.dispatchEvent(new Event("change", { bubbles: true }));
   }
   if (username) set(username, fill.username);
+  const current = inspect();
   if (
-    !password.isConnected ||
-    !visible(password) ||
-    password.type !== "password" ||
-    password.form !== owner ||
-    !safe()
+    current?.password !== password ||
+    current.username !== username ||
+    (username && username.value !== fill.username)
   )
     return;
   set(password, fill.password);
@@ -114,6 +119,7 @@ export async function access(page: Target, login?: Login) {
     "The active site changed. Reopen Kitpass.",
   );
   try {
+    checkActive();
     const [answer] = await chrome.scripting.executeScript({
       target: { tabId: page.id, frameIds: [0] },
       func: form,

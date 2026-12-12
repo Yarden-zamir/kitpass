@@ -1,3 +1,4 @@
+import themes from "../themes.json";
 import { describe, test, expect } from "bun:test";
 import {
   site,
@@ -10,8 +11,8 @@ import {
   search,
   validate,
 } from "../src/model";
-import { backup, create, save, unlock } from "../src/vault";
-import { store } from "../src/kitshn";
+import { backup, create, createDevice, save, unlock } from "../src/vault";
+import { store, update, request } from "../src/kitshn";
 
 const entry = login({
   id: "id",
@@ -24,6 +25,51 @@ const entry = login({
 });
 const pass = "a disposable test phrase";
 describe("Vault format", () => {
+  test("device keys require the right vault and authenticated ciphertext", async () => {
+    const { vault, code } = await createDevice([entry]);
+    const snapshot = JSON.stringify(vault.box);
+    expect(Object.keys(vault.box).sort()).toEqual([
+      "bound",
+      "format",
+      "id",
+      "logins",
+      "recovery",
+    ]);
+    for (const secret of [vault.key, code, entry.password, entry.origin])
+      expect(snapshot.includes(secret)).toBe(false);
+    expect((await unlock(backup(snapshot), code, "recovery")).items).toEqual([
+      entry,
+    ]);
+    expect((await unlock(vault.box, vault.key, "session")).items).toEqual([
+      entry,
+    ]);
+    const next = await createDevice(vault.items);
+    await expect(
+      unlock(
+        { ...vault.box, recovery: next.vault.box.recovery },
+        vault.key,
+        "session",
+      ),
+    ).rejects.toThrow("Cannot unlock");
+    expect(() =>
+      backup(JSON.stringify({ ...vault.box, logins: vault.box.logins + " " })),
+    ).toThrow("valid encrypted");
+    await expect(unlock(next.vault.box, code, "recovery")).rejects.toThrow(
+      "Cannot unlock",
+    );
+    await expect(unlock(next.vault.box, vault.key, "session")).rejects.toThrow(
+      "Cannot unlock",
+    );
+    await expect(
+      unlock({ ...vault.box, logins: next.vault.box.logins }, code, "recovery"),
+    ).rejects.toThrow("Cannot unlock");
+    expect(() =>
+      backup(JSON.stringify({ ...vault.box, id: "invalid" })),
+    ).toThrow("valid encrypted");
+    expect(() => backup(JSON.stringify({ ...vault.box, master: "" }))).toThrow(
+      "valid encrypted",
+    );
+  });
   test("password, recovery and session keys decrypt the same ciphertext", async () => {
     const { vault, code } = await create(pass, [entry]);
     const text = JSON.stringify(vault.box);
@@ -45,7 +91,9 @@ describe("Vault format", () => {
     }
     const next = await save(vault, vault.items);
     expect(next.box.logins).not.toBe(vault.box.logins);
-    expect(next.box.master).toBe(vault.box.master);
+    expect(next.box.format === 1 && next.box.master).toBe(
+      vault.box.format === 1 && vault.box.master,
+    );
   });
   test("wrong passwords, edits and old keys fail closed", async () => {
     const { vault, code } = await create(pass, [entry]);
@@ -137,6 +185,9 @@ describe("Accounts", () => {
       ...plan.updates,
       ...plan.additions,
     ]);
+    expect(() => preview("url,user,password,login_password", [])).toThrow(
+      "only one password",
+    );
     expect(() => preview("name,password\nx,y", [])).toThrow("CSV");
     expect(() => preview('name,url,username,password\nx,"bad', [])).toThrow(
       "Invalid CSV",
@@ -163,4 +214,111 @@ test("Kitshn conflicts, missing grants and invalid replies never become empty va
       data: { error: { code: "not-found", message: "No key kitpass." } },
     }))(),
   ).toEqual({ box: null, version: 0 });
+});
+
+function luminance(hex: string) {
+  const linear = [1, 3, 5].map((i) => {
+    const x = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+  });
+  return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+}
+for (const theme of Object.values(themes)) {
+  for (const mode of ["light", "dark"] as const) {
+    test(theme.label + " " + mode + " text contrast", () => {
+      const colors = theme[mode];
+      const checkPair = (fg: string, bg: string) => {
+        const a = luminance(fg),
+          b = luminance(bg);
+        expect(
+          (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05),
+          fg + " on " + bg,
+        ).toBeGreaterThanOrEqual(4.5);
+      };
+      for (const bg of [colors.surface, colors.canvas, colors.raised]) {
+        checkPair(colors.ink, bg);
+        checkPair(colors.muted, bg);
+      }
+      checkPair(colors["select-fg"], colors.select);
+      checkPair(colors["accent-fg"], colors.accent);
+      checkPair(colors["error-fg"], colors["error-surface"]);
+      for (const bg of [
+        colors.green,
+        colors.yellow,
+        colors.pink,
+        colors["toggle-on"],
+      ])
+        checkPair("#000000", bg);
+    });
+  }
+}
+
+test("rejects another account or snapshot at the same version before writing", async () => {
+  const { vault } = await createDevice([entry]);
+  const before = { version: 4, principal: "one", box: vault.box };
+  for (const next of [
+    { ...before, principal: "two" },
+    {
+      ...before,
+      box: {
+        ...before.box,
+        recovery: (await createDevice()).vault.box.recovery,
+      },
+    },
+  ]) {
+    let writes = 0;
+    await expect(
+      update(
+        async (write) => {
+          if (write) writes++;
+          return next;
+        },
+        before,
+        vault.box,
+      ),
+    ).rejects.toThrow("account or vault changed");
+    expect(writes).toBe(0);
+  }
+});
+test("personal and card writes verify the principal and passkey before KV", async () => {
+  const requests: string[] = [];
+  const { vault } = await createDevice();
+  let principal = "one",
+    passkey = false;
+  const fixture = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      requests.push(req.method + " " + path);
+      if (path === "/_kitshn/me")
+        return Response.json({
+          principalId: principal,
+          signedIn: true,
+          canUse: true,
+          passkey,
+        });
+      return Response.json({ version: 1, value: vault.box });
+    },
+  });
+  try {
+    const origin = fixture.url.origin;
+    const write = { version: 0, principal: "one", box: vault.box };
+    expect((await request(origin, write, null, true, true)).status).toBe(403);
+    passkey = true;
+    principal = "two";
+    expect((await request(origin, write)).status).toBe(403);
+    expect(requests).toEqual(["GET /_kitshn/me", "GET /_kitshn/me"]);
+    principal = "one";
+    for (const card of [true, false])
+      expect((await request(origin, write, null, card, true)).status).toBe(200);
+    expect(requests.slice(2)).toEqual([
+      "GET /_kitshn/me",
+      "PUT /_kitshn/kv/kitpass",
+      "GET /_kitshn/me",
+      "PUT /_kitshn/kv/me/kitpass",
+    ]);
+  } finally {
+    fixture.stop(true);
+  }
 });

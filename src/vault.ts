@@ -34,7 +34,12 @@ function aes(raw: Bytes) {
     "decrypt",
   ]);
 }
-type Context = "master" | "recovery" | "logins";
+type Context =
+  | "master"
+  | "recovery"
+  | "logins"
+  | `device/${string}/${"recovery" | "logins"}`
+  | `device/${string}/logins/${string}`;
 function params(context: Context, iv: Bytes) {
   return {
     name: "AES-GCM",
@@ -61,30 +66,69 @@ async function open(key: Bytes, context: Context, box: string) {
     ),
   );
 }
-export type Envelope = {
-  format: 1;
-  salt: string;
-  master: string;
+export type DeviceBox = {
+  format: 2;
+  bound?: true;
+  id: string;
   recovery: string;
   logins: string;
 };
+export type Envelope =
+  | DeviceBox
+  | {
+      format: 1;
+      salt: string;
+      master: string;
+      recovery: string;
+      logins: string;
+    };
 export type Vault = { box: Envelope; key: string; items: Login[] };
 export const maxValue = 256 * 1024;
 export function envelope(value: unknown): Envelope {
   const box = value as Envelope;
   check(
-    box?.format === 1 &&
+    ((box?.format === 1 &&
       Object.keys(box).length === 5 &&
       [box.salt, box.master, box.recovery, box.logins].every(
         (s) => typeof s === "string",
       ) &&
       box.salt.length === 24 &&
-      box.master.length === 80 &&
+      box.master.length === 80) ||
+      (box?.format === 2 &&
+        (box.bound === true
+          ? Object.keys(box).length === 5
+          : !Object.hasOwn(box, "bound") && Object.keys(box).length === 4) &&
+        typeof box.id === "string" &&
+        /^[a-f0-9]{32}$/.test(box.id) &&
+        typeof box.logins === "string" &&
+        typeof box.recovery === "string")) &&
       box.recovery.length === 80 &&
       utf8.encode(JSON.stringify(box)).length <= maxValue,
     "Unsupported or damaged Kitpass vault.",
   );
+  try {
+    for (const field of [
+      box.logins,
+      box.recovery,
+      ...(box.format === 1 ? [box.salt, box.master] : []),
+    ]) {
+      if (btoa(atob(field)) !== field) throw Error();
+    }
+    if (
+      box.logins.length < 40 ||
+      (box.format === 1 && atob(box.salt).length !== 16)
+    )
+      throw Error();
+  } catch {
+    throw new Problem("Unsupported or damaged Kitpass vault.");
+  }
   return box;
+}
+function loginContext(box: Envelope): Context {
+  if (box.format === 1) return "logins";
+  return box.bound
+    ? `device/${box.id}/logins/${box.recovery}`
+    : `device/${box.id}/logins`;
 }
 export function backup(text: string) {
   try {
@@ -102,7 +146,7 @@ export async function save(vault: Vault, items: Login[]): Promise<Vault> {
     .pipeThrough(new CompressionStream("gzip"));
   const logins = await seal(
     decode(vault.key),
-    "logins",
+    loginContext(vault.box),
     new Uint8Array(await new Response(compressed).arrayBuffer()),
   );
   const box = { ...vault.box, logins };
@@ -111,6 +155,22 @@ export async function save(vault: Vault, items: Login[]): Promise<Vault> {
     "The encrypted vault exceeds Kitshn’s 256 KiB limit. Save fewer logins.",
   );
   return { ...vault, items, box };
+}
+export async function createDevice(items: Login[] = []) {
+  const key = random(32),
+    recovery = random(32),
+    id = crypto.randomUUID().replaceAll("-", "");
+  const box: DeviceBox = {
+    format: 2,
+    bound: true,
+    id,
+    recovery: await seal(recovery, `device/${id}/recovery`, key),
+    logins: "",
+  };
+  return {
+    vault: await save({ box, key: encode(key), items }, items),
+    code: encode(recovery),
+  };
 }
 export async function create(password: string, items: Login[] = []) {
   check(
@@ -138,17 +198,23 @@ export async function unlock(
   mode: "master" | "recovery" | "session" = "master",
 ): Promise<Vault> {
   try {
-    const key =
-      mode === "session"
-        ? decode(input)
-        : await open(
-            mode === "master"
-              ? await master(input, decode(box.salt))
-              : decode(input.trim()),
-            mode,
-            box[mode],
-          );
-    const compressed = await open(key, "logins", box.logins);
+    let key: Bytes;
+    if (mode === "session") key = decode(input);
+    else if (mode === "recovery")
+      key = await open(
+        decode(input.trim()),
+        box.format === 2 ? `device/${box.id}/recovery` : "recovery",
+        box.recovery,
+      );
+    else {
+      check(box.format === 1, "Use Kitshn to unlock this vault.");
+      key = await open(
+        await master(input, decode(box.salt)),
+        "master",
+        box.master,
+      );
+    }
+    const compressed = await open(key, loginContext(box), box.logins);
     const plain = new Blob([compressed])
       .stream()
       .pipeThrough(new DecompressionStream("gzip"));
@@ -170,7 +236,9 @@ export async function unlock(
     return { box, items, key: encode(key) };
   } catch {
     throw new Problem(
-      "Cannot unlock this vault. Check the password or recovery key and the vault contents.",
+      box.format === 2
+        ? "Cannot unlock this vault. Check the recovery key or link this device again."
+        : "Cannot unlock this vault. Check the password or recovery key and the vault contents.",
     );
   }
 }

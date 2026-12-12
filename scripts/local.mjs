@@ -24,6 +24,8 @@ const files = {
   "/app.css": "text/css",
   "/bridge.html": "text/html",
   "/icon.png": "image/png",
+  "/fonts/BricolageGrotesque.ttf": "font/ttf",
+  "/fonts/JetBrainsMono.ttf": "font/ttf",
 };
 const assets = createServer(async (req, res) => {
   try {

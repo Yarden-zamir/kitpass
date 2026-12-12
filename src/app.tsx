@@ -1,6 +1,18 @@
+import {
+  active as checkActive,
+  lock,
+  remember,
+  resume,
+  timeout,
+} from "./session";
+import { matches, update, StaleVault } from "./kitshn";
+import { trust, openDevice } from "./device";
+import { SharedView } from "./shared-view";
+import { Appearance, Button, Choice, Hints } from "./appearance";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  Users,
   ArrowRight,
   Copy,
   Download,
@@ -36,6 +48,7 @@ import {
 } from "./model";
 import {
   create,
+  createDevice,
   save,
   unlock,
   backup,
@@ -46,32 +59,20 @@ import {
   access,
   extension,
   popup,
-  remember,
-  resume,
   server,
+  signIn,
   sync,
   target,
-  timeout,
   type Target,
 } from "./browser";
 import type { RecordVersion } from "./kitshn";
 
 const brand = (
-  <div className="brand">
+  <div className="brand" data-tip="Kitpass protects your personal logins.">
     <img width="35" height="35" src="icon.png" alt="" />
     Kitpass
   </div>
 );
-const locks = new BroadcastChannel("kitpass-lock");
-function lock() {
-  document.body.replaceChildren();
-  locks.postMessage("lock");
-  if (extension)
-    void chrome.storage.session
-      .remove("session")
-      .finally(() => location.reload());
-  else location.reload();
-}
 function copy(value: string) {
   return navigator.clipboard.writeText(value);
 }
@@ -85,8 +86,23 @@ function download(box: Envelope) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 type Mode =
-  "vault" | "favorites" | "edit" | "import" | "security" | "generator";
-type Gate = "unlock" | "create" | "recover" | "restore" | "rotate";
+  | "shared"
+  | "vault"
+  | "favorites"
+  | "edit"
+  | "import"
+  | "security"
+  | "generator";
+type Gate =
+  | "setup"
+  | "device"
+  | "link"
+  | "rekey"
+  | "unlock"
+  | "create"
+  | "recover"
+  | "restore"
+  | "rotate";
 function Password({
   label,
   value,
@@ -100,7 +116,7 @@ function Password({
 }) {
   const [show, set] = useState(false);
   return (
-    <label>
+    <label data-tip={label + " for this vault or login."}>
       {label}
       <span className="input">
         <input
@@ -111,14 +127,15 @@ function Password({
           value={value}
           onChange={(e) => onChange(e.target.value)}
         />
-        <button
+        <Button
+          tip={show ? "Hide the password." : "Reveal the password."}
           type="button"
           className="icon"
-          title={show ? "Hide" : "Show"}
+          aria-label={show ? "Hide" : "Show"}
           onClick={() => set(!show)}
         >
           {show ? <EyeOff /> : <Eye />}
-        </button>
+        </Button>
       </span>
     </label>
   );
@@ -137,12 +154,86 @@ function GateForm({
     [again, A] = useState(""),
     [file, F] = useState<File>();
   const title = {
-    create: "Create your vault",
+    setup: "Create your vault",
+    device: "Welcome back",
+    link: "Link this browser",
+    rekey: "Replace vault keys",
+    create: "Create with a password",
     unlock: "Welcome back",
     recover: "Recover access",
     restore: "Restore a backup",
     rotate: "Change master password",
   }[mode];
+  if (
+    mode === "setup" ||
+    mode === "device" ||
+    mode === "link" ||
+    mode === "rekey"
+  ) {
+    const setup = mode === "setup",
+      link = mode === "link",
+      rotate = mode === "rekey";
+    return (
+      <form
+        autoComplete="off"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit("", old, "");
+        }}
+      >
+        <h1>{title}</h1>
+        <p>
+          {setup
+            ? "Use your Kitshn session and trust this browser. Save a recovery key to link other devices."
+            : link
+              ? "Enter your recovery key once on this trusted browser."
+              : rotate
+                ? "Only this browser will stay linked. Save the new recovery key to reconnect your other devices."
+                : "Use your Kitshn session on this trusted browser."}
+        </p>
+        {link && (
+          <Password label="Recovery key" autoFocus value={old} onChange={O} />
+        )}
+        <Button
+          className="primary"
+          tip="Use your Kitshn access and device key."
+        >
+          <Unlock />
+          {link
+            ? "Link browser"
+            : rotate
+              ? "Replace keys"
+              : "Continue with Kitshn"}
+        </Button>
+        {setup ? (
+          <>
+            <Button
+              type="button"
+              tip="Choose a separate vault password."
+              onClick={() => change("create")}
+            >
+              Use a master password instead
+            </Button>
+            <Button
+              type="button"
+              tip="Open an encrypted backup."
+              onClick={() => change("restore")}
+            >
+              Restore backup
+            </Button>
+          </>
+        ) : (
+          <Button
+            type="button"
+            tip="Choose how to unlock."
+            onClick={() => change(rotate ? "unlock" : link ? "device" : "link")}
+          >
+            {link || rotate ? "Back" : "Use recovery key"}
+          </Button>
+        )}
+      </form>
+    );
+  }
   const reset = ["create", "recover", "rotate"].includes(mode);
   return (
     <form
@@ -157,13 +248,15 @@ function GateForm({
         {reset
           ? "Choose a unique phrase with at least 14 characters. Keep the new recovery key offline."
           : mode === "restore"
-            ? "Select an encrypted Kitpass backup and enter its master password."
+            ? "Use the recovery key for a Kitshn backup or the password for a password backup."
             : "Unlock your personal Kitshn vault."}
       </p>
       {mode === "restore" && (
         <input
           required
           type="file"
+          aria-label="Backup file"
+          data-tip="Choose an encrypted Kitpass backup."
           accept=".kitpass"
           onChange={(e) => F(e.target.files?.[0])}
         />
@@ -178,37 +271,47 @@ function GateForm({
         />
       )}
       <Password
-        label={reset ? "New master password" : "Master password"}
+        label={
+          mode === "restore"
+            ? "Recovery key or password"
+            : reset
+              ? "New master password"
+              : "Master password"
+        }
         value={pass}
         onChange={P}
         autoFocus={!["rotate", "recover"].includes(mode)}
       />
       {reset && <Password label="Repeat password" value={again} onChange={A} />}
-      <button className="primary">
+      <Button
+        tip={mode === "unlock" ? "Unlock this vault." : title + "."}
+        className="primary"
+      >
         <Unlock />
         {mode === "unlock" ? "Unlock" : title}
-      </button>
-      <button
+      </Button>
+      <Button
+        tip={
+          mode === "unlock"
+            ? "Reset your password with a recovery key."
+            : mode === "create"
+              ? "Return to Kitshn setup."
+              : "Return to the previous screen."
+        }
         type="button"
         className="quiet"
         onClick={() =>
           change(
             mode === "unlock"
               ? "recover"
-              : mode === "create"
-                ? "restore"
-                : mode === "restore"
-                  ? "create"
-                  : "unlock",
+              : mode === "create" || mode === "restore"
+                ? "setup"
+                : "unlock",
           )
         }
       >
-        {mode === "unlock"
-          ? "Use recovery key"
-          : mode === "create"
-            ? "Restore backup"
-            : "Back"}
-      </button>
+        {mode === "unlock" ? "Use recovery key" : "Back"}
+      </Button>
     </form>
   );
 }
@@ -217,6 +320,7 @@ function App() {
   const [record, R] = useState<RecordVersion>(),
     [vault, V] = useState<Vault>(),
     [gate, G] = useState<Gate>("unlock"),
+    [pending, stage] = useState<Vault>(),
     [code, C] = useState("");
   const [busy, B] = useState(false),
     [error, E] = useState(""),
@@ -233,6 +337,7 @@ function App() {
     [symbols, Y] = useState(true),
     [generated, H] = useState("");
   const activity = useRef(Date.now()),
+    fileChoice = useRef(0),
     filter = useRef<HTMLInputElement>(null);
   const items = vault?.items ?? [];
   const list = search(items, query)
@@ -244,6 +349,7 @@ function App() {
   const current = list.find((e) => e.id === selected) ?? list[0];
   const saved = items.find((e) => e.id === draft?.id);
   function change(next: Mode) {
+    fileChoice.current++;
     M(next);
     G("unlock");
     D(undefined);
@@ -264,13 +370,28 @@ function App() {
     try {
       await action();
     } catch (error) {
-      E(message(error));
+      if (error instanceof StaleVault) await lock();
+      else E(message(error));
     } finally {
       B(false);
     }
   }
-  function copied(s: string) {
+  async function currentAccess() {
+    try {
+      const fresh = await sync();
+      check(
+        record && matches(fresh, record),
+        "The vault changed. Unlock again.",
+      );
+    } catch (error) {
+      await lock();
+      throw error;
+    }
+  }
+  function copied(s: string, local = false) {
     void task(async () => {
+      if (!local) await currentAccess();
+      checkActive();
       await copy(s);
       N("Copied to clipboard");
     });
@@ -282,37 +403,30 @@ function App() {
     }
   }, [notice]);
   useEffect(() => {
-    locks.onmessage = () => {
-      if (extension)
-        void chrome.storage.session
-          .remove("session")
-          .finally(() => location.reload());
-      else location.reload();
-    };
     void task(async () => {
       T(await target());
       const record = await sync();
+      const key = await resume(record.principal!);
       R(record);
       if (!record.box) {
-        G("create");
+        G("setup");
         return;
       }
-      const key = await resume();
+      if (record.box.format === 2) G("device");
+
       if (key) {
         try {
-          V(await unlock(record.box, key, "session"));
-          await remember(key);
+          const opened = await unlock(record.box, key, "session");
+          checkActive();
+          V(opened);
         } catch {
-          await chrome.storage.session.remove("session");
+          await lock();
         }
       }
     });
-    return () => {
-      locks.onmessage = null;
-    };
   }, []);
   useEffect(() => {
-    if (!vault) return;
+    if (!vault && !pending) return;
     const expire = () => {
       if (Date.now() - activity.current >= timeout) {
         lock();
@@ -322,7 +436,8 @@ function App() {
     function active(event: Event) {
       if (expire() || !event.isTrusted) return;
       activity.current = Date.now();
-      if (extension) void remember(vault!.key);
+      if (extension && vault)
+        void remember(vault.key, record!.principal!, true).catch(() => {});
       if (event instanceof KeyboardEvent) {
         if (event.key === "Escape" && !busy) change("vault");
         if ((event.metaKey || event.ctrlKey) && event.key === "k") {
@@ -332,43 +447,70 @@ function App() {
       }
     }
     const timer = setInterval(expire, 1000);
-    const hide = () => {
-      if (!extension) document.body.replaceChildren();
-    };
-    const show = (e: PageTransitionEvent) => {
-      if (e.persisted) location.reload();
-    };
     window.addEventListener("keydown", active);
     window.addEventListener("pointerdown", active);
-    window.addEventListener("pagehide", hide);
-    window.addEventListener("pageshow", show);
     document.addEventListener("visibilitychange", expire);
     return () => {
       clearInterval(timer);
       window.removeEventListener("keydown", active);
       window.removeEventListener("pointerdown", active);
-      window.removeEventListener("pagehide", hide);
-      window.removeEventListener("pageshow", show);
       document.removeEventListener("visibilitychange", expire);
     };
-  }, [vault, busy]);
+  }, [vault, busy, pending]);
 
-  async function accept(next: Vault, write: boolean, key = "") {
-    if (write) R(await sync({ version: record!.version, box: next.box }));
+  function prepare({ vault, code }: { vault: Vault; code: string }) {
+    activity.current = Date.now();
+    stage(vault);
+    C(code);
+  }
+  async function accept(next: Vault, write: boolean) {
+    checkActive();
+    if (write) R(await update(sync, record!, next.box));
+    checkActive();
     activity.current = Date.now();
     change("vault");
     V(next);
-    C(key);
-    await remember(next.key);
+    stage(undefined);
+    C("");
+    await remember(next.key, record!.principal!);
   }
   function authorize(pass: string, secret: string, again: string, file?: File) {
     void task(async () => {
+      if (gate === "setup" || gate === "rekey") {
+        if (gate === "rekey") check(vault, "Unlock first.");
+        return prepare(await createDevice(vault?.items));
+      }
+      if (gate === "device" || gate === "link") {
+        const fresh = await sync();
+        check(
+          record?.principal === fresh.principal,
+          "Account changed. Reload the vault.",
+        );
+        R(fresh);
+        check(fresh.box?.format === 2, "Reload the vault.");
+        const linked =
+          gate === "link"
+            ? await unlock(fresh.box, secret, "recovery")
+            : await openDevice(fresh.box, fresh.principal!);
+        if (gate === "link") await trust(linked, fresh.principal!);
+        return accept(linked, false);
+      }
       if (gate === "restore") {
         check(file && file.size <= fileLimit, "Choose an encrypted backup.");
-        return accept(await unlock(backup(await file.text()), pass), true);
+        const snapshot = backup(await file.text());
+        const next = await unlock(
+          snapshot,
+          pass,
+          snapshot.format === 2 ? "recovery" : "master",
+        );
+        return prepare(await createDevice(next.items));
       }
       if (gate === "unlock") {
         const fresh = await sync();
+        check(
+          record?.principal === fresh.principal,
+          "Account changed. Reload the vault.",
+        );
         check(fresh.box, "Reload to create a vault.");
         R(fresh);
         return accept(await unlock(fresh.box, pass), false);
@@ -385,7 +527,7 @@ function App() {
               )
             ).items;
       const result = await create(pass, data);
-      await accept(result.vault, true, result.code);
+      prepare(result);
     });
   }
   async function commit(next: Login[], id = "") {
@@ -429,29 +571,33 @@ function App() {
   }
   function fill(entry: Login) {
     void task(async () => {
+      await currentAccess();
       await access(page!, entry);
       N("Filled. Review the form before you submit.");
     });
   }
   function fileInput(file?: File) {
+    const choice = ++fileChoice.current;
     I(undefined);
     U(false);
     if (file)
       void task(async () => {
         check(file.size <= fileLimit, "Choose a CSV file under 8 MiB.");
-        I(preview(await file.text(), items));
+        const data = await file.text();
+        if (choice === fileChoice.current) I(preview(data, items));
       });
   }
   const expand = popup && (
-    <button
+    <Button
+      tip="Open the vault in a full tab."
       className="icon"
-      title="Open full vault"
+      aria-label="Open full vault"
       onClick={() =>
         chrome.tabs.create({ url: chrome.runtime.getURL("index.html?full") })
       }
     >
       <Expand />
-    </button>
+    </Button>
   );
   const feedback = (
     <>
@@ -472,8 +618,9 @@ function App() {
     return (
       <main className="gate">
         <section>
-          <div className="row">
+          <div className="row mast">
             {brand}
+            <Appearance />
             {expand}
           </div>
           <fieldset disabled={busy}>
@@ -481,18 +628,38 @@ function App() {
               <>
                 <h1>Keep your recovery key</h1>
                 <p>
-                  Save this key offline. Anyone with this key and your vault can
-                  read your logins.
+                  Save this key offline. Kitpass will write the vault after you
+                  confirm. Anyone with this key and the vault can read your
+                  logins.
                 </p>
                 <code>{code}</code>
-                <button onClick={() => copied(code)}>
+                <Button
+                  tip="Copy your recovery key."
+                  onClick={() => copied(code, true)}
+                >
                   <Copy />
                   Copy key
-                </button>
-                <button className="primary" onClick={() => C("")}>
+                </Button>
+                <Button
+                  tip="Continue to the vault."
+                  className="primary"
+                  onClick={() =>
+                    void task(async () => {
+                      if (pending!.box.format === 2)
+                        await trust(pending!, record!.principal!);
+                      await accept(pending!, true);
+                    })
+                  }
+                >
                   I saved the key
                   <ArrowRight />
-                </button>
+                </Button>
+                <Button
+                  tip="Discard this key and lock the vault."
+                  onClick={() => void lock()}
+                >
+                  Cancel
+                </Button>
               </>
             ) : record ? (
               <GateForm
@@ -507,13 +674,35 @@ function App() {
             ) : busy ? (
               <p>Contacting Kitshn…</p>
             ) : (
-              <button onClick={() => location.reload()}>Try again</button>
+              <>
+                <Button
+                  tip="Open the Kitshn sign-in page."
+                  onClick={() => {
+                    const url = signIn;
+                    if (extension) void chrome.tabs.create({ url });
+                    else location.assign(url);
+                  }}
+                >
+                  Sign in to Kitshn
+                </Button>
+                <Button
+                  tip="Reconnect to Kitshn."
+                  onClick={() => location.reload()}
+                >
+                  Try again
+                </Button>
+              </>
             )}
           </fieldset>
           {feedback}
-          <footer>
-            <ShieldCheck />
-            {new URL(server).host}
+          <footer data-tip="Kitshn site for this vault.">
+            <span
+              className="sticker ok"
+              data-tip="Kitshn stores the encrypted vault."
+            >
+              <ShieldCheck /> Kitshn
+            </span>
+            <span>{new URL(server).host}</span>
           </footer>
         </section>
       </main>
@@ -526,55 +715,85 @@ function App() {
       ["generator", "Generator", Shuffle],
       ["import", "Import", FileUp],
       ["security", "Security", ShieldCheck],
+      ["shared", "Shared", Users],
     ] as const
-  ).map(([key, name, Icon]) => (
-    <button
-      title={name}
-      key={key}
-      className={mode === key ? "active" : ""}
-      onClick={() => change(key)}
-    >
-      <Icon />
-      <span>{name}</span>
-    </button>
-  ));
+  )
+    .filter(([key]) => extension || key !== "shared")
+    .map(([key, name, Icon]) => (
+      <Button
+        tip={"Open " + name.toLowerCase() + "."}
+        aria-label={name}
+        aria-current={mode === key ? "page" : undefined}
+        key={key}
+        disabled={busy}
+        className={mode === key ? "active" : ""}
+        onClick={() => change(key)}
+      >
+        <Icon />
+        <span>{name}</span>
+      </Button>
+    ));
   function actions(item: Login) {
     return (
       <div className="actions">
         {item.origin === page?.origin && (
-          <button className="primary" onClick={() => fill(item)}>
+          <Button
+            tip="Fill this login on the current site."
+            className="primary"
+            onClick={() => fill(item)}
+          >
             <MousePointerClick />
             Fill
-          </button>
+          </Button>
         )}
-        <button title="Copy password" onClick={() => copied(item.password)}>
+        <Button
+          tip="Copy the password."
+          aria-label="Copy password"
+          onClick={() => copied(item.password)}
+        >
           <Copy />
           {!popup && "Copy password"}
-        </button>
-        <button onClick={() => edit(item)}>Edit</button>
+        </Button>
+        <Button
+          tip="Edit this login."
+          onClick={() =>
+            void task(async () => {
+              await currentAccess();
+              edit(item);
+            })
+          }
+        >
+          Edit
+        </Button>
       </div>
     );
   }
   return (
     <main className="shell">
       <aside>
-        <div className="row">
+        <div className="row mast">
           {brand}
+          <Appearance />
           {expand}
-          <button className="icon mobile" title="Lock" onClick={lock}>
+          <Button
+            tip="Lock the vault."
+            className="icon mobile"
+            aria-label="Lock"
+            onClick={() => void lock()}
+          >
             <Lock />
-          </button>
+          </Button>
         </div>
         <nav>{nav}</nav>
         <div className="lower">
-          <footer>
+          <footer data-tip="The vault locks after five minutes of inactivity.">
             <ShieldCheck />
             Locks after 5 min
           </footer>
-          <button onClick={lock}>
+          <Button tip="Lock the vault." onClick={() => void lock()}>
             <Lock />
             Lock vault
-          </button>
+          </Button>
         </div>
       </aside>
       <div className="content">
@@ -592,17 +811,27 @@ function App() {
                 });
               }}
             >
-              <button
+              <Button
+                tip="Discard this draft and return to logins."
                 type="button"
                 className="quiet"
                 onClick={() => change("vault")}
               >
                 <ChevronLeft />
                 All logins
-              </button>
+              </Button>
               <h1>{saved ? "Edit login" : "New login"}</h1>
               {(["name", "origin", "username"] as const).map((key, i) => (
-                <label key={key}>
+                <label
+                  key={key}
+                  data-tip={
+                    [
+                      "Name this login.",
+                      "Use the full website URL.",
+                      "Enter the account name or email.",
+                    ][i]
+                  }
+                >
                   {["Title", "Website", "Username"][i]}
                   <input
                     required={key !== "username"}
@@ -620,7 +849,8 @@ function App() {
                 onChange={(password) => D({ ...draft, password })}
               />
               <div className="row">
-                <button
+                <Button
+                  tip="Generate a new password."
                   type="button"
                   className="quiet"
                   onClick={() =>
@@ -629,37 +859,41 @@ function App() {
                 >
                   <Shuffle />
                   Generate
-                </button>
-                <button
+                </Button>
+                <Button
+                  tip="Copy this password."
                   className="quiet"
                   type="button"
                   onClick={() => copied(draft.password)}
                 >
                   <Copy />
                   Copy
-                </button>
+                </Button>
               </div>
-              <label>
+              <label data-tip="Add a private note to this login.">
                 Notes
                 <textarea
                   value={draft.note}
                   onChange={(e) => D({ ...draft, note: e.target.value })}
                 />
               </label>
-              <label className="row">
-                <input
-                  type="checkbox"
-                  checked={draft.favorite}
-                  onChange={(e) => D({ ...draft, favorite: e.target.checked })}
-                />
-                Favorite
-              </label>
+              <Choice
+                label="Favorite"
+                tip="Show this login in Favorites."
+                checked={draft.favorite}
+                change={(favorite) => D({ ...draft, favorite })}
+              />
               <div className="row">
-                <button className="primary">
+                <Button tip="Save the login in your vault." className="primary">
                   {saved ? "Update login" : "Save login"}
-                </button>
+                </Button>
                 {saved && (
-                  <button
+                  <Button
+                    tip={
+                      remove
+                        ? "Permanently delete this login."
+                        : "Ask to delete this login."
+                    }
                     type="button"
                     className="danger"
                     onClick={() =>
@@ -672,33 +906,58 @@ function App() {
                   >
                     <Trash2 />
                     {remove ? "Confirm delete" : "Delete"}
-                  </button>
+                  </Button>
                 )}
               </div>
             </form>
+          ) : mode === "shared" ? (
+            <SharedView page={page} />
           ) : mode === "security" ? (
             <section className="tool">
-              {gate === "rotate" ? (
-                <GateForm mode="rotate" change={G} submit={authorize} />
+              {gate === "rotate" || gate === "rekey" ? (
+                <GateForm mode={gate} change={G} submit={authorize} />
               ) : (
                 <>
                   <h1>Security</h1>
                   <p>
                     {server} · Automatic lock after five minutes of inactivity.
                   </p>
-                  <button onClick={() => download(vault.box)}>
+                  <Button
+                    tip="Download an encrypted copy of the vault."
+                    onClick={() =>
+                      void task(async () => {
+                        await currentAccess();
+                        checkActive();
+                        download(vault.box);
+                      })
+                    }
+                  >
                     <Download />
                     Encrypted backup
-                  </button>
+                  </Button>
                   <p>
                     Restore a backup to an empty vault. Keep the password or
                     recovery key that matches the backup.
                   </p>
-                  <button onClick={() => G("rotate")}>
-                    <RefreshCw />
-                    Change master password
-                  </button>
-                  <p>This also replaces your recovery key.</p>
+                  <Button
+                    tip="Replace encryption and recovery keys and trust only this browser."
+                    onClick={() => G("rekey")}
+                  >
+                    <ShieldCheck />
+                    {vault.box.format === 2
+                      ? "Replace vault keys"
+                      : "Switch to Kitshn"}
+                  </Button>
+                  {vault.box.format === 1 && (
+                    <Button
+                      tip="Choose a new password and recovery key."
+                      onClick={() => G("rotate")}
+                    >
+                      <RefreshCw />
+                      Change master password
+                    </Button>
+                  )}
+                  <p>Save the new recovery key after any change.</p>
                 </>
               )}
             </section>
@@ -711,6 +970,7 @@ function App() {
               </p>
               <input
                 aria-label="CSV file"
+                data-tip="Preview a Chrome or Bitwarden export."
                 type="file"
                 accept=".csv,text/csv"
                 onChange={(e) => fileInput(e.target.files?.[0])}
@@ -742,16 +1002,15 @@ function App() {
                     ))}
                   </div>
                   {!!plan.updates.length && (
-                    <label className="row">
-                      <input
-                        type="checkbox"
-                        checked={replace}
-                        onChange={(e) => U(e.target.checked)}
-                      />
-                      Update changed logins
-                    </label>
+                    <Choice
+                      label="Update changed logins"
+                      tip="Replace saved logins with changed values from the file."
+                      checked={replace}
+                      change={U}
+                    />
                   )}
-                  <button
+                  <Button
+                    tip="Import the selected logins."
                     className="primary"
                     disabled={
                       !plan.additions.length &&
@@ -762,7 +1021,7 @@ function App() {
                     }
                   >
                     Confirm import
-                  </button>
+                  </Button>
                 </>
               )}
             </section>
@@ -770,7 +1029,7 @@ function App() {
             <section className="tool">
               <h1>Password generator</h1>
               <code>{generated}</code>
-              <label>
+              <label data-tip="Choose 12 to 128 characters.">
                 Length · {length}
                 <input
                   type="range"
@@ -783,26 +1042,31 @@ function App() {
                   }}
                 />
               </label>
-              <label className="row">
-                <input
-                  type="checkbox"
-                  checked={symbols}
-                  onChange={(e) => {
-                    Y(e.target.checked);
-                    H(generate(length, e.target.checked));
-                  }}
-                />
-                Include symbols
-              </label>
+              <Choice
+                label="Include symbols"
+                tip="Include special characters in generated passwords."
+                checked={symbols}
+                change={(value) => {
+                  Y(value);
+                  H(generate(length, value));
+                }}
+              />
               <div className="row">
-                <button className="primary" onClick={() => copied(generated)}>
+                <Button
+                  tip="Copy the generated password."
+                  className="primary"
+                  onClick={() => copied(generated, true)}
+                >
                   <Copy />
                   Copy
-                </button>
-                <button onClick={() => H(generate(length, symbols))}>
+                </Button>
+                <Button
+                  tip="Create another password."
+                  onClick={() => H(generate(length, symbols))}
+                >
                   <Shuffle />
                   Regenerate
-                </button>
+                </Button>
               </div>
             </section>
           ) : (
@@ -810,23 +1074,41 @@ function App() {
               <header>
                 <h1>
                   {mode === "favorites" ? "Favorites" : "Logins"}{" "}
-                  <small>{list.length}</small>
+                  <small
+                    className="sticker wait"
+                    data-tip="Number of matching logins."
+                  >
+                    {list.length}
+                  </small>
                 </h1>
-                <button className="primary" onClick={() => edit()}>
+                <Button
+                  tip="Create a login."
+                  className="primary"
+                  onClick={() => edit()}
+                >
                   <Plus />
                   New login
-                </button>
+                </Button>
               </header>
               {page && (
                 <div className="site row">
-                  <b>{page.origin}</b>
-                  <button onClick={capture}>Save from page</button>
+                  <b data-tip="Active website for save and fill.">
+                    {page.origin}
+                  </b>
+                  <Button
+                    tip="Review the login from this page."
+                    onClick={capture}
+                  >
+                    Save from page
+                  </Button>
                 </div>
               )}
               <div className="input">
                 <Search />
                 <input
                   type="search"
+                  data-tip="Search by name, site, username or note."
+                  aria-label="Search your vault"
                   ref={filter}
                   placeholder="Search your vault"
                   value={query}
@@ -849,10 +1131,13 @@ function App() {
                       <p>
                         Save your first login or bring your passwords across.
                       </p>
-                      <button onClick={() => change("import")}>
+                      <Button
+                        tip="Choose a CSV to import."
+                        onClick={() => change("import")}
+                      >
                         <FileUp />
                         Import CSV
-                      </button>
+                      </Button>
                     </>
                   )}
                 </div>
@@ -866,8 +1151,10 @@ function App() {
                           "entry " + (entry === current ? "selected" : "")
                         }
                       >
-                        <button
+                        <Button
+                          tip="View login details."
                           className="entryMain"
+                          aria-current={entry === current ? "true" : undefined}
                           onClick={() => S(entry.id)}
                         >
                           <strong>{entry.name[0].toUpperCase()}</strong>
@@ -876,19 +1163,20 @@ function App() {
                             <small>{entry.username || entry.origin}</small>
                           </span>
                           {entry.favorite && <Star />}
-                        </button>
+                        </Button>
                         <div className="mobile">
                           {entry === current && (
                             <>
                               <div className="row">
                                 <small>{entry.origin}</small>
-                                <button
+                                <Button
+                                  tip="Copy the username."
                                   className="icon"
-                                  title="Copy username"
+                                  aria-label="Copy username"
                                   onClick={() => copied(entry.username)}
                                 >
                                   <Copy />
-                                </button>
+                                </Button>
                               </div>
                               {actions(entry)}
                             </>
@@ -900,8 +1188,14 @@ function App() {
                   <article>
                     <header>
                       <strong>{current.name[0].toUpperCase()}</strong>
-                      <button
-                        title="Toggle favorite"
+                      <Button
+                        tip={
+                          current.favorite
+                            ? "Remove from favorites."
+                            : "Add to favorites."
+                        }
+                        aria-label="Toggle favorite"
+                        aria-pressed={current.favorite}
                         className="icon"
                         onClick={() =>
                           void task(() =>
@@ -919,26 +1213,42 @@ function App() {
                         <Star
                           fill={current.favorite ? "currentColor" : "none"}
                         />
-                      </button>
+                      </Button>
                     </header>
                     <h2>{current.name}</h2>
                     <p>{current.origin}</p>
-                    <label>Username</label>
+                    <div
+                      className="caption"
+                      data-tip="Account name for this login."
+                    >
+                      Username
+                    </div>
                     <div className="row">
                       {current.username || "—"}
-                      <button
+                      <Button
+                        tip="Copy the username."
                         className="icon"
-                        title="Copy username"
+                        aria-label="Copy username"
                         onClick={() => copied(current.username)}
                       >
                         <Copy />
-                      </button>
+                      </Button>
                     </div>
-                    <label>Password</label>
+                    <div
+                      className="caption"
+                      data-tip="Use Edit to reveal the password."
+                    >
+                      Password
+                    </div>
                     <p>••••••••••••</p>
                     {current.note && (
                       <>
-                        <label>Notes</label>
+                        <div
+                          className="caption"
+                          data-tip="Private notes for this login."
+                        >
+                          Notes
+                        </div>
                         <p className="notes">{current.note}</p>
                       </>
                     )}
@@ -956,5 +1266,10 @@ function App() {
 }
 if (window === window.top) {
   if (popup) document.body.className = "popup";
-  createRoot(document.getElementById("root")!).render(<App />);
+  createRoot(document.getElementById("root")!).render(
+    <>
+      <Hints />
+      <App />
+    </>,
+  );
 }

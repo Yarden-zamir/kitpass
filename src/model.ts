@@ -137,8 +137,14 @@ export function preview(text: string, items: Login[]) {
     throw new Problem("Invalid CSV. Check quotes and column counts.");
   }
   const header = rows.shift()?.map((h) => h.toLowerCase().trim()) ?? [];
-  const column = (...names: string[]) =>
-    header.findIndex((h) => names.includes(h));
+  const column = (...names: string[]) => {
+    const found = header.filter((h) => names.includes(h));
+    check(
+      found.length <= 1,
+      "Choose a CSV with only one " + names[0] + " column.",
+    );
+    return header.indexOf(found[0]);
+  };
   const url = column("url", "website", "login_uri", "origin"),
     user = column("username", "login_username", "user"),
     pass = column("password", "login_password"),

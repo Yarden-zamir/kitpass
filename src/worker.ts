@@ -1,4 +1,7 @@
+import { lock } from "./session";
 import { request, type Write } from "./kitshn";
+declare const KITPASS_STRONG: boolean;
+declare const KITPASS_CARD_MODE: boolean;
 declare const KITPASS_ORIGIN: string;
 
 // Kitshn accepts writes only from the site's own origin. The relay handles ciphertext only.
@@ -15,7 +18,13 @@ async function relay(write?: Write) {
         const [answer] = await chrome.scripting.executeScript({
           target: { tabId },
           func: request,
-          args: write ? [KITPASS_ORIGIN, write] : [KITPASS_ORIGIN],
+          args: [
+            KITPASS_ORIGIN,
+            write ?? null,
+            null,
+            KITPASS_CARD_MODE,
+            KITPASS_STRONG,
+          ],
         });
         return answer.result;
       }
@@ -29,18 +38,19 @@ async function relay(write?: Write) {
 }
 chrome.runtime.onMessage.addListener((payload, sender, reply) => {
   if (
-    !sender.url?.startsWith(chrome.runtime.getURL("index.html")) ||
+    sender.id !== chrome.runtime.id ||
+    !["index.html", "index.html?full"].some(
+      (path) => sender.url === chrome.runtime.getURL(path),
+    ) ||
     payload?.type !== "sync"
   )
     return;
   relay(payload.write).then(reply, () => reply(null));
   return true;
 });
-chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name !== "lock") return;
-  const { session } = await chrome.storage.session.get<{
-    session?: { key: string; until: number };
-  }>("session");
-  if (session && session.until <= Date.now())
-    await chrome.storage.session.remove("session");
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "lock") void lock(true);
+});
+chrome.idle.onStateChanged.addListener((state) => {
+  if (state === "locked") void lock();
 });

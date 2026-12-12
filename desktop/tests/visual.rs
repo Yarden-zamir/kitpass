@@ -4,8 +4,11 @@ fn main() {
     let target = std::env::var("KITPASS_URL").expect("Start the disposable fixture first");
     assert!(target.starts_with("http://127.0.0.1:"));
     run(|w, cx| {
+        let sharing = std::env::var_os("KITPASS_TEST_SHARE").is_some();
+        let device = std::env::var_os("KITPASS_TEST_DEVICE").is_some();
         cx.spawn_in(w, async move |this, cx| {
             let mut step = 0;
+            let mut appearance_step = 0;
             for _ in 0..120 {
                 cx.background_executor()
                     .timer(Duration::from_millis(160))
@@ -19,6 +22,141 @@ fn main() {
                     .update_in(cx, |v, w, cx| {
                         if v.busy {
                             return false;
+                        }
+                        if sharing {
+                            if let Ok(dir) = std::env::var("KITPASS_SHOTS") {
+                                w.render_to_image()
+                                    .unwrap()
+                                    .save(PathBuf::from(dir).join(format!("sharing-{step}.png")))
+                                    .unwrap();
+                            }
+                            match step {
+                                0 => {
+                                    assert!(v.screen == Device);
+                                    v.perform("unlock", w, cx)
+                                }
+                                1 => {
+                                    assert!(v.screen == Logins);
+                                    v.selected = text(&v.session["items"][0]["id"]);
+                                    v.perform("recipients", w, cx)
+                                }
+                                2 => {
+                                    assert!(v.screen == Share);
+                                    v.who = "friend".into();
+                                    v.approver = "approver".into();
+                                    v.proof = true;
+                                    cx.notify()
+                                }
+                                3 => v.perform("share", w, cx),
+                                4 => {
+                                    assert!(v.screen == Logins);
+                                    v.perform("shares", w, cx)
+                                }
+                                5 => {
+                                    assert!(v.screen == Shared);
+                                    v.selected = text(&v.directory["wires"][0]["id"]);
+                                    v.perform("revoke", w, cx)
+                                }
+                                _ => {
+                                    assert!(v.screen == Logins);
+                                    cx.quit();
+                                    return true;
+                                }
+                            }
+                            step += 1;
+                            return false;
+                        }
+                        if device {
+                            if let Ok(dir) = std::env::var("KITPASS_SHOTS") {
+                                if v.screen != RecoveryKey {
+                                    w.render_to_image()
+                                        .unwrap()
+                                        .save(PathBuf::from(dir).join(format!("device-{step}.png")))
+                                        .unwrap();
+                                }
+                            }
+                            match step {
+                                0 => {
+                                    assert!(v.screen == Setup);
+                                    v.perform("setup", w, cx)
+                                }
+                                1 => {
+                                    assert!(
+                                        v.screen == RecoveryKey
+                                            && text(&v.session["code"]).len() == 44
+                                    );
+                                    v.perform("done", w, cx)
+                                }
+                                2 => {
+                                    assert!(v.screen == Logins);
+                                    v.quick(4, w, cx)
+                                }
+                                3 => {
+                                    assert!(v.screen == Favorites);
+                                    v.quick(1, w, cx)
+                                }
+                                4 => {
+                                    assert!(v.screen == Logins);
+                                    v.quick(3, w, cx)
+                                }
+                                5 => {
+                                    assert!(v.screen == Editor);
+                                    v.quick(2, w, cx)
+                                }
+                                6 => {
+                                    assert!(v.screen == Device && v.session.is_null());
+                                    v.perform("unlock", w, cx)
+                                }
+                                7 => {
+                                    assert!(v.screen == Logins);
+                                    v.perform("keys", w, cx)
+                                }
+                                8 => {
+                                    assert!(v.screen == Rekey);
+                                    v.perform("rekey", w, cx)
+                                }
+                                9 => {
+                                    assert!(v.screen == RecoveryKey);
+                                    v.lock(w, cx)
+                                }
+                                _ => {
+                                    assert!(v.screen == Device);
+                                    cx.quit();
+                                    return true;
+                                }
+                            }
+                            step += 1;
+                            return false;
+                        }
+                        if step == 2 && appearance_step < 5 {
+                            let choices = [
+                                ("ink", "system"),
+                                ("ink", "dark"),
+                                ("pine", "dark"),
+                                ("pine", "light"),
+                                ("ink", "light"),
+                            ];
+                            let (theme, mode) = choices[appearance_step];
+                            assert_eq!((v.appearance.theme, v.appearance.mode), (theme, mode));
+                            assert_eq!(Appearance::load().mode, mode);
+                            assert_eq!(Appearance::load().theme, theme);
+                            if mode != "system" {
+                                assert_eq!(Theme::global(cx).is_dark(), mode == "dark")
+                            }
+                            if let Ok(dir) = std::env::var("KITPASS_SHOTS") {
+                                w.render_to_image()
+                                    .unwrap()
+                                    .save(
+                                        PathBuf::from(dir)
+                                            .join(format!("desktop-{theme}-{mode}.png")),
+                                    )
+                                    .unwrap();
+                            }
+                            appearance_step += 1;
+                            if let Some(&(theme, mode)) = choices.get(appearance_step) {
+                                v.set_appearance(Appearance { theme, mode }, w, cx);
+                                return false;
+                            }
                         }
                         if let Ok(dir) = std::env::var("KITPASS_SHOTS") {
                             let image = w.render_to_image().unwrap();

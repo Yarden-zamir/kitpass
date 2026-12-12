@@ -5,6 +5,6 @@ export default defineApp(
     output: "dist/web",
     kv: true,
     hostname: true,
-    build: "npm ci && bun scripts/build.ts",
+    build: "npm ci --ignore-scripts && bun --no-env-file scripts/build.ts --web",
   }),
 );

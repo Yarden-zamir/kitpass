@@ -1,9 +1,10 @@
+import { update } from "./kitshn";
+import { version } from "../package.json";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import { writeFile, readFile, stat } from "node:fs/promises";
 import {
   site,
-  endpoint,
   check,
   Problem,
   generate,
@@ -15,13 +16,43 @@ import {
   fileLimit,
   type Login,
 } from "./model";
-import { create, unlock, save, backup, type Envelope } from "./vault";
+import {
+  create,
+  createDevice,
+  unlock,
+  save,
+  backup,
+  type Envelope,
+} from "./vault";
 import { desktop } from "./desktop";
-import { request, store } from "./kitshn";
+import { install, chromeHost } from "./chrome-host";
+import {
+  directory,
+  shared,
+  share,
+  revoke,
+  removeShared,
+  requestStatus,
+  keyAction,
+} from "./sharing";
+import { connection, configure, trust, openDevice } from "./native";
 
 const help = `Kitpass · encrypted logins for Kitshn
 
-  kitpass init KEYFILE          Create a vault and save the recovery key
+  kitpass chrome EXTENSION_ID  Link the installed Chrome extension to shared logins
+  kitpass connect CARD [SHARES] [--passkey]  Save Kitshn card IDs on this device
+  kitpass request ID            Show an Ask and its Kitshn review page
+  kitpass test KEY              Start the key’s configured test Action
+  kitpass rotate KEY            Start the key’s configured rotation Action
+  kitpass shares                Show shared keys, direct Wires and requests
+  kitpass share ID              Give timed access to one saved login
+  kitpass shared KEY            Pipe one shared password after a fresh Kitshn read
+  kitpass revoke WIRE           Withdraw one direct login Wire
+  kitpass unshare KEY           Delete a shared copy after revocation
+  kitpass init KEYFILE          Create a Kitshn vault and save the recovery key
+  kitpass link                  Trust this device with a recovery key
+  kitpass rekey KEYFILE         Rotate keys and trust only this device
+  kitpass init-password KEYFILE Create a password vault instead
   kitpass list                  List titles, origins and IDs
   kitpass search                Prompt for a search term
   kitpass add                   Add a login
@@ -32,11 +63,11 @@ const help = `Kitpass · encrypted logins for Kitshn
   kitpass generate [LENGTH]     Pipe a random password to another program
   kitpass import CSV            Preview, then skip or update duplicates
   kitpass backup FILE           Save an encrypted snapshot
-  kitpass restore FILE          Restore to an empty account
+  kitpass restore FILE KEYFILE  Restore to a new device vault and save its new key
   kitpass passwd KEYFILE        Change password and recovery key
   kitpass recover KEYFILE       Reset with the old recovery key
 
-Set KITPASS_URL to the Kitshn site. The default is http://127.0.0.1:18787.
+Set KITPASS_CARD to a private Kitshn card ID or KITPASS_URL to a site. The default is http://127.0.0.1:18787.
 All prompts hide input. Keep key files offline. Use new paths for output.`;
 
 const [cmd, arg, ...extra] = process.argv.slice(2);
@@ -77,24 +108,22 @@ async function file() {
   );
   return readFile(arg, "utf8");
 }
-async function protect(data: string) {
-  check(arg, "Choose a new output path.");
+async function protect(data: string, path = arg) {
+  check(path, "Choose a new output path.");
   try {
-    await writeFile(arg, data, { mode: 0o600, flag: "wx" });
+    await writeFile(path, data, { mode: 0o600, flag: "wx" });
   } catch {
     throw new Problem("Choose a new, writable output path.");
   }
 }
 const clean = (s: string) => s.replace(/[\p{Cc}\p{Cf}]/gu, "");
-function connection() {
-  const url = endpoint(process.env.KITPASS_URL ?? "http://127.0.0.1:18787");
-  const token =
-    process.env.KITPASS_URL && url.startsWith("https:")
-      ? process.env.KITPASS_ACCESS_TOKEN
-      : undefined;
-  return store((write) => request(url, write, token));
-}
 async function main() {
+  if (cmd === "--version") return console.log(version);
+  if (cmd?.startsWith("chrome-extension://")) return chromeHost(cmd);
+  if (cmd === "chrome" && arg && !extra.length) {
+    install(arg);
+    return console.log("Linked Chrome to shared logins.");
+  }
   if (cmd === "--desktop") {
     try {
       process.stdout.write(JSON.stringify(await desktop(connection())));
@@ -104,7 +133,55 @@ async function main() {
     return;
   }
   if (!cmd || ["help", "-h", "--help"].includes(cmd)) return console.log(help);
+  if (cmd === "connect") {
+    const args = process.argv.slice(3);
+    const strong = args.at(-1) === "--passkey";
+    if (strong) args.pop();
+    check(
+      args.length === 1 || args.length === 2,
+      "Use kitpass connect CARD [SHARES] [--passkey].",
+    );
+    configure(args[0], args[1], strong);
+    return console.log("Saved the Kitshn connection. Restart the app.");
+  }
+  if (cmd === "request" && arg && !extra.length)
+    return console.log(JSON.stringify(requestStatus(arg)));
+  if ((cmd === "test" || cmd === "rotate") && arg && !extra.length) {
+    const list = directory();
+    const action = list.entries.find((e) => e.key === arg)?.[cmd];
+    check(action, "No matching Kitshn Action.");
+    check(
+      (await prompt(
+        "Type " +
+          cmd +
+          " to start " +
+          clean(action) +
+          " on " +
+          clean(list.name),
+      )) === cmd,
+      "Cancelled.",
+    );
+    return console.log(keyAction(arg, cmd, action));
+  }
+  if (cmd === "shares" && !arg)
+    return console.log(JSON.stringify(directory(), null, 2));
+  if (cmd === "shared" && arg && !extra.length) {
+    check(!process.stdout.isTTY, "Pipe the shared password to a trusted tool.");
+    return output(shared(arg).password);
+  }
+  if ((cmd === "revoke" || cmd === "unshare") && arg && !extra.length) {
+    if (cmd === "revoke") revoke(arg);
+    else {
+      check(
+        (await prompt("Type delete to remove the shared copy")) === "delete",
+        "Cancelled.",
+      );
+      removeShared(arg);
+    }
+    return console.log("Done. Other grants and copies can remain.");
+  }
   const required = [
+    "share",
     "edit",
     "favorite",
     "get",
@@ -113,25 +190,34 @@ async function main() {
     "backup",
     "restore",
     "init",
+    "init-password",
+    "rekey",
     "passwd",
     "recover",
   ];
   check(
-    !extra.length &&
+    (cmd === "restore" ? extra.length === 1 && !!extra[0] : !extra.length) &&
       (required.includes(cmd)
         ? !!arg
         : cmd === "generate" ||
-          (!arg && ["add", "list", "search"].includes(cmd))),
+          (!arg && ["add", "list", "search", "link"].includes(cmd))),
     "Check arguments with kitpass help.",
   );
   if (cmd === "generate") return output(generate(arg ? Number(arg) : 24));
   const sync = connection();
-  const { box, version } = await sync();
+  const previous = await sync();
+  const { box } = previous;
   const put = async (value: Envelope) => {
-    await sync({ box: value, version });
+    await update(sync, previous, value);
     console.log("Saved.");
   };
   async function reset(items: Login[]) {
+    if (cmd !== "init-password" && cmd !== "passwd") {
+      const { vault, code } = await createDevice(items);
+      await protect(code + "\n", cmd === "restore" ? extra[0] : arg);
+      await trust(vault);
+      return put(vault.box);
+    }
     const pass = await prompt("New master password (14+ characters)");
     check(
       pass === (await prompt("Repeat master password")),
@@ -141,29 +227,47 @@ async function main() {
     await protect(code + "\n");
     await put(vault.box);
   }
-  if (cmd === "init" || cmd === "restore") {
+  if (["init", "init-password", "restore"].includes(cmd)) {
     check(!box, "A vault already exists.");
-    if (cmd === "init") return reset([]);
+    if (cmd !== "restore") return reset([]);
     const snapshot = backup(await file());
+    if (snapshot.format === 2) {
+      const restored = await unlock(
+        snapshot,
+        await prompt("Backup recovery key"),
+        "recovery",
+      );
+      return reset(restored.items);
+    }
     const mode = await prompt(
       "Type recovery to use a recovery key, or press Enter for a password.",
     );
-    await unlock(
+    const restored = await unlock(
       snapshot,
       await prompt("Backup password or key"),
       mode === "recovery" ? "recovery" : "master",
     );
-    return put(snapshot);
+    return reset(restored.items);
   }
   check(box, "No vault. Use kitpass init KEYFILE.");
   if (cmd === "backup") return protect(JSON.stringify(box));
+  if (cmd === "link") {
+    check(
+      box.format === 2,
+      "Use rekey to switch this password vault to Kitshn.",
+    );
+    await trust(await unlock(box, await prompt("Recovery key"), "recovery"));
+    return console.log("Device linked.");
+  }
   const vault =
     cmd === "recover"
       ? await unlock(box, await prompt("Recovery key"), "recovery")
-      : await unlock(box, await prompt("Master password"));
+      : box.format === 2
+        ? await openDevice(box)
+        : await unlock(box, await prompt("Master password"));
   const items = vault.items;
   const commit = async (next: Login[]) => put((await save(vault, next)).box);
-  if (cmd === "passwd" || cmd === "recover") return reset(items);
+  if (["passwd", "recover", "rekey"].includes(cmd)) return reset(items);
   if (cmd === "list" || cmd === "search") {
     for (const e of search(
       items,
@@ -204,6 +308,46 @@ async function main() {
   }
   const current = items.find((i) => i.id === arg);
   check(current || cmd === "add", "No login with that ID.");
+  if (cmd === "share") {
+    const list = directory();
+    for (const member of list.members)
+      console.error(clean(member.name + " · " + member.id));
+    console.error(
+      "Kitshn will hold a separate copy in " +
+        clean(list.name) +
+        ". Other readers of the store can access it.",
+    );
+    for (const reader of list.readers)
+      console.error(
+        clean(reader.name + " via " + reader.source + " · " + reader.lifetime),
+      );
+    const who = await prompt("Member ID");
+    const duration = await prompt("Duration (15m, 1h or 24h)");
+    const approver = await prompt("Approver ID (Enter for none)");
+    if (approver)
+      console.error(
+        "Approvers can grant separate access that lasts longer or covers more keys. This timer applies only to your Wire.",
+      );
+    const proof = await prompt("Require a passkey? (yes or no)");
+    check(proof === "yes" || proof === "no", "Choose yes or no.");
+    check(
+      (await prompt(
+        "Type share to grant " + clean(who) + " access for " + clean(duration),
+      )) === "share",
+      "Cancelled.",
+    );
+    return console.log(
+      JSON.stringify(
+        share(current!, {
+          review: list.review,
+          who,
+          duration,
+          passkey: proof === "yes",
+          approver,
+        }),
+      ),
+    );
+  }
   if (cmd === "get") return output(current!.password);
   if (cmd === "remove") {
     check(

@@ -1,3 +1,4 @@
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
         Theme, ThemeMode,
@@ -14,9 +15,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PINE: u32 = 0x183e35;
-const LIME: u32 = 0xcaff93;
-const MUTED: u32 = 0x62766d;
+include!("appearance.rs");
+include!("sharing.rs");
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn kp_install();
+    fn kp_action() -> i32;
+    fn kp_copy(bytes: *const u8, size: usize);
+    fn kp_clear();
+}
+fn copy_secret(value: String, _cx: &mut App) -> String {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        kp_copy(value.as_ptr(), value.len());
+        "Copied. Kitpass clears this copy in 30 seconds.".into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        _cx.write_to_clipboard(ClipboardItem::new_string(value));
+        "Copied to the clipboard.".into()
+    }
+}
 const IDLE: Duration = Duration::from_secs(300);
 
 // The companion executable receives secrets only on anonymous pipes.
@@ -24,8 +43,21 @@ fn invoke(request: Value) -> Option<Value> {
     let path = if cfg!(debug_assertions) {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist/kitpass")
     } else {
-        std::env::current_exe().ok()?.with_file_name("kitpass")
+        let exe = std::env::current_exe().ok()?;
+        if exe.file_name()?.to_str()? == "Kitpass" {
+            exe.with_file_name("kitpass-cli")
+        } else {
+            exe.with_file_name(if cfg!(windows) {
+                "kitpass.exe"
+            } else {
+                "kitpass"
+            })
+        }
     };
+    #[cfg(feature = "visual-tests")]
+    let path = std::env::var_os("KITPASS_TEST_CLI")
+        .map(PathBuf::from)
+        .unwrap_or(path);
     let mut child = Command::new(path)
         .arg("--desktop")
         .stdin(Stdio::piped())
@@ -44,6 +76,15 @@ fn invoke(request: Value) -> Option<Value> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
+    Connect,
+    Share,
+    Shared,
+    Connecting,
+    Setup,
+    Device,
+    Link,
+    Rekey,
+    RestoreDevice,
     Unlock,
     Create,
     Recover,
@@ -58,7 +99,19 @@ enum Screen {
 use Screen::*;
 
 struct Kitpass {
+    appearance: Appearance,
+    palette: Palette,
     screen: Screen,
+    preview_site: bool,
+    route: String,
+    stamp: String,
+    sharing: bool,
+    directory: Value,
+    who: String,
+    approver: String,
+    proof: bool,
+    duration: &'static str,
+    share_title: String,
     fields: HashMap<&'static str, Entity<InputState>>,
     notes: Option<Entity<TextareaState>>,
     session: Value,
@@ -77,11 +130,8 @@ fn text(value: &Value) -> String {
 fn title(s: impl Into<SharedString>) -> Div {
     div()
         .text_2xl()
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::EXTRA_BOLD)
         .child(s.into())
-}
-fn muted(s: impl Into<SharedString>) -> Div {
-    div().text_sm().text_color(rgb(MUTED)).child(s.into())
 }
 fn row() -> Div {
     div().flex().items_center().gap_3()
@@ -89,18 +139,31 @@ fn row() -> Div {
 fn column() -> Div {
     div().flex().flex_col().gap_3()
 }
-fn card() -> Div {
-    column()
-        .rounded_xl()
-        .p_6()
-        .bg(rgb(0xffffff))
-        .border_1()
-        .border_color(rgb(0xe0e8df))
-}
 impl Kitpass {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance = Appearance::load();
+        let palette = appearance.apply(window, cx);
+        cx.observe_window_appearance(window, |v, w, cx| {
+            if v.appearance.mode == "system" {
+                v.palette = v.appearance.apply(w, cx);
+                cx.notify()
+            }
+        })
+        .detach();
         let mut app = Self {
-            screen: Unlock,
+            appearance,
+            palette,
+            screen: Connecting,
+            preview_site: false,
+            route: String::new(),
+            stamp: String::new(),
+            sharing: false,
+            directory: Value::Null,
+            who: String::new(),
+            approver: String::new(),
+            proof: false,
+            duration: "15m",
+            share_title: String::new(),
             fields: HashMap::new(),
             notes: None,
             session: Value::Null,
@@ -113,13 +176,45 @@ impl Kitpass {
             generation: 0,
             activity: Instant::now(),
         };
-        app.show(Unlock, window, cx);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            kp_install()
+        }
+        cx.observe_keystrokes(|view, e, w, cx| {
+            let k = &e.keystroke;
+            if (if cfg!(target_os = "macos") {
+                k.modifiers.platform
+            } else {
+                k.modifiers.control
+            }) && !k.modifiers.shift
+                && !k.modifiers.alt
+            {
+                match k.key.as_str() {
+                    "l" => view.lock(w, cx),
+                    "k" => view.quick(1, w, cx),
+                    "n" => view.quick(3, w, cx),
+                    _ => {}
+                }
+            }
+        })
+        .detach();
+        app.show(Connecting, window, cx);
         app.call("status", window, cx);
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
                 if this
                     .update_in(cx, |view, w, cx| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let action = unsafe { kp_action() };
+                            if action != 0 {
+                                view.quick(action, w, cx);
+                                return;
+                            }
+                        }
                         view.expire(w, cx);
                     })
                     .is_err()
@@ -131,6 +226,30 @@ impl Kitpass {
         .detach();
         app
     }
+    fn quick(&mut self, action: i32, w: &mut Window, cx: &mut Context<Self>) {
+        if action == 2 {
+            self.lock(w, cx);
+            return;
+        }
+        cx.activate(true);
+        w.activate_window();
+        if self.expire(w, cx)
+            || self.busy
+            || self.session.is_null()
+            || !matches!(self.screen, Logins | Favorites)
+        {
+            return;
+        }
+        self.perform(
+            match action {
+                3 => "new",
+                4 => "stars",
+                _ => "vault",
+            },
+            w,
+            cx,
+        )
+    }
     fn expire(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.activity.elapsed() >= IDLE {
             self.lock(w, cx);
@@ -139,13 +258,17 @@ impl Kitpass {
         false
     }
     fn lock(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            kp_clear()
+        }
         self.generation += 1;
         self.session = Value::Null;
         self.selected.clear();
         self.file.clear();
         self.busy = false;
         self.activity = Instant::now();
-        self.show(Unlock, w, cx);
+        self.show(Connecting, w, cx);
         self.call("status", w, cx);
     }
     fn field(
@@ -194,10 +317,21 @@ impl Kitpass {
         self.notice.clear();
         self.confirm = false;
         self.screen = next;
+        if !matches!(next, Share | Shared) {
+            self.directory = Value::Null;
+            self.share_title.clear()
+        }
+        self.who.clear();
+        self.approver.clear();
+        self.proof = false;
+        self.duration = "15m";
         if next != Preview {
             self.preview = Value::Null
         }
         let names: &[&str] = match next {
+            Connect => &["Private site card ID", "Shared vault card ID (optional)"],
+            Share => &["Find a member"],
+            Link | RestoreDevice => &["Recovery key"],
             Unlock | Restore => &["Master password"],
             Create => &["Master password", "Repeat password"],
             Recover => &["Recovery key", "Master password", "Repeat password"],
@@ -230,13 +364,13 @@ impl Kitpass {
         let mut req = json!({"action":action,"version":self.session["version"],"key":self.session["key"],"id":self.selected});
         if matches!(
             action,
-            "unlock" | "create" | "rotate" | "recover" | "restore"
+            "unlock" | "create" | "rotate" | "recover" | "restore" | "link"
         ) {
             req["pass"] = self.read("Master password", cx).into();
             req["again"] = self.read("Repeat password", cx).into();
             req["old"] = self
                 .read(
-                    if action == "recover" {
+                    if matches!(action, "recover" | "link" | "restore") {
                         "Recovery key"
                     } else {
                         "Current password"
@@ -245,12 +379,39 @@ impl Kitpass {
                 )
                 .into();
         }
+        req["stamp"] = self.stamp.clone().into();
+        if action == "done" {
+            req["pending"] = self.session["pending"].clone();
+        }
+        req["previewSite"] = self.preview_site.into();
+        req["route"] = self.route.clone().into();
+        if action == "connect" {
+            req["siteCard"] = self.read("Private site card ID", cx).trim().into();
+            req["storeCard"] = self
+                .read("Shared vault card ID (optional)", cx)
+                .trim()
+                .into();
+            req["strong"] = self.proof.into();
+        }
+        if matches!(action, "test" | "rotate-key") {
+            let kind = if action == "test" { "test" } else { "rotate" };
+            req["digest"] = self.directory["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["key"] == self.selected)
+                .unwrap()[kind]
+                .clone();
+        }
+        if action == "share" {
+            req["grant"] = json!({"who":self.who,"approver":self.approver,"passkey":self.proof,"duration":self.duration,"review":self.directory["review"]});
+        }
         if action == "save" {
             req["entry"] = json!({"name":self.read("Title",cx),"origin":self.read("Website",cx),"username":self.read("Username",cx),"password":self.read("Password",cx),"note":self.notes.as_ref().unwrap().read(cx).value().to_string()});
         }
         if matches!(
             action,
-            "preview" | "import" | "replace" | "backup" | "restore"
+            "preview" | "import" | "replace" | "backup" | "restore" | "inspect"
         ) {
             req["path"] = self.file.clone().into();
             req["digest"] = self.preview["digest"].clone();
@@ -271,11 +432,64 @@ impl Kitpass {
     }
     fn receive(&mut self, mut answer: Value, w: &mut Window, cx: &mut Context<Self>) {
         if answer["error"].is_string() {
+            if answer["lock"] == true {
+                self.generation += 1;
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    kp_clear()
+                }
+                self.session = Value::Null;
+                self.selected.clear();
+                self.file.clear();
+                self.show(Connecting, w, cx);
+            }
             self.notice = text(&answer["error"]);
             return;
         }
-        if let Some(exists) = answer["exists"].as_bool() {
-            self.show(if exists { Unlock } else { Create }, w, cx);
+        if answer["stamp"].is_string() {
+            self.stamp = text(&answer["stamp"]);
+        }
+        if answer["choose"] == true {
+            self.show(Connect, w, cx);
+        } else if answer["connected"] == true {
+            self.preview_site = false;
+            self.show(Connecting, w, cx);
+            self.call("status", w, cx);
+        } else if answer["url"].is_string() {
+            cx.open_url(&text(&answer["url"]));
+        } else if answer["info"].is_object() {
+            self.directory["info"] = answer["info"].take();
+        } else if let Some(exists) = answer["exists"].as_bool() {
+            self.route = text(&answer["route"]);
+            self.sharing = answer["sharing"] == true;
+            self.show(
+                if !exists {
+                    Setup
+                } else if answer["device"] == true {
+                    Device
+                } else {
+                    Unlock
+                },
+                w,
+                cx,
+            );
+        } else if let Some(device) = answer["restoreDevice"].as_bool() {
+            self.show(if device { RestoreDevice } else { Restore }, w, cx);
+        } else if answer["directory"].is_object() {
+            self.directory = answer["directory"].take();
+            self.share_title = text(&answer["title"]);
+            self.show(
+                if answer["action"] == "shares" {
+                    Shared
+                } else {
+                    Share
+                },
+                w,
+                cx,
+            );
+        } else if answer["refresh"] == true {
+            self.show(Logins, w, cx);
+            self.notice = text(&answer["notice"]);
         } else if answer["key"].is_string() {
             self.session = answer;
             if !text(&self.session["code"]).is_empty() {
@@ -303,8 +517,7 @@ impl Kitpass {
             self.field("Password", text(&answer["generated"]), true, w, cx);
             self.notice = "Generated a 24-character password.".into();
         } else if answer["copy"].is_string() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text(&answer["copy"])));
-            self.notice = "Password copied to your clipboard.".into();
+            self.notice = copy_secret(text(&answer["copy"]), cx);
         } else {
             self.notice = text(&answer["notice"])
         }
@@ -338,7 +551,7 @@ impl Kitpass {
                 if let Some(path) = file {
                     view.file = path.to_string_lossy().into_owned();
                     if action == "restore" {
-                        view.show(Restore, w, cx)
+                        view.call("inspect", w, cx)
                     } else {
                         view.call(action, w, cx)
                     }
@@ -366,12 +579,18 @@ impl Kitpass {
             }
             "vault" => self.show(Logins, w, cx),
             "stars" => self.show(Favorites, w, cx),
+            "local" => {
+                self.preview_site = true;
+                self.show(Connecting, w, cx);
+                self.call("status", w, cx)
+            }
+            "settings" => self.show(Connect, w, cx),
+            "password" => self.show(Create, w, cx),
+            "pair" => self.show(Link, w, cx),
+            "keys" => self.show(Rekey, w, cx),
+            "retry" => self.call("status", w, cx),
             "reset" => self.show(Recover, w, cx),
             "change" => self.show(Rotate, w, cx),
-            "done" => {
-                self.session["code"] = Value::Null;
-                self.show(Logins, w, cx)
-            }
             "delete" if !self.confirm => {
                 self.confirm = true;
                 cx.notify()
@@ -392,8 +611,7 @@ impl Kitpass {
                 } else {
                     self.read("Password", cx)
                 };
-                cx.write_to_clipboard(ClipboardItem::new_string(value));
-                self.notice = "Copied to your clipboard.".into();
+                self.notice = copy_secret(value, cx);
                 cx.notify();
             }
             _ => self.call(action, w, cx),
@@ -405,60 +623,109 @@ impl Kitpass {
         label: &'static str,
         primary: bool,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Button {
         let nav = matches!(
             action,
             "vault" | "stars" | "pick" | "backup" | "change" | "lock"
-        ) && !primary;
-        div()
-            .id(action)
-            .rounded_lg()
-            .px_4()
-            .py_2()
-            .cursor_pointer()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(rgb(if primary {
-                LIME
-            } else if nav {
-                0x224c40
-            } else {
-                0xeaf0eb
-            }))
-            .text_color(rgb(if action == "delete" {
-                0xae3737
-            } else if nav {
-                0xf1f9ed
-            } else {
-                PINE
-            }))
-            .hover(move |style| {
-                style.bg(rgb(if primary {
-                    0xb0ef77
-                } else if nav {
-                    0x386356
-                } else {
-                    0xdbe8de
-                }))
-            })
-            .on_click(cx.listener(move |view, _, w, cx| view.perform(action, w, cx)))
-            .child(label)
+        );
+        let tone = match action {
+            "delete" => Tone::Danger,
+            _ if nav && primary => Tone::Selected,
+            _ if primary => Tone::Action,
+            _ => Tone::Default,
+        };
+        let tip = match action {
+            "vault" => "Show all saved logins.",
+            "stars" => "Show your favorite logins.",
+            "pick" => "Preview logins from a CSV file.",
+            "backup" => "Save an encrypted copy of this vault.",
+            "change" => "Replace the master password and recovery key.",
+            "lock" => "Lock your vault.",
+            "new" => "Create a login.",
+            "unlock" if self.screen == Device => "Use your Kitshn access and device key.",
+            "unlock" => "Open the vault with your password.",
+            "reset" => "Reset the password with your recovery key.",
+            "restore" => "Select an encrypted backup.",
+            "save" => "Save this login.",
+            "delete" if self.confirm => "Permanently delete this login.",
+            "delete" => "Ask to delete this login.",
+            "generate" => "Generate a 24-character password.",
+            "copy-draft" => "Copy the password.",
+            "copy-key" => "Copy your recovery key.",
+            "cancel" => "Discard changes and go back.",
+            "done" => "Continue to your vault.",
+            "import" => "Add new accounts and skip duplicates.",
+            "replace" => "Add new accounts and update changed logins.",
+            _ => label,
+        };
+        self.palette
+            .button(action, label, tip, tone, cx)
+            .on_click(cx.listener(move |v, _, w, cx| v.perform(action, w, cx)))
     }
     fn input(&self, key: &'static str) -> Div {
         if key == "Notes" {
-            return column()
-                .gap_1()
-                .child(muted(key))
-                .child(Textarea::new(self.notes.as_ref().unwrap()));
+            return column().gap_1().child(self.palette.muted(key)).child(
+                Textarea::new(self.notes.as_ref().unwrap())
+                    .bg(self.palette.surface)
+                    .border(self.palette.width()),
+            );
         }
-        let mut input = Input::new(&self.fields[key]);
+        let mut input = Input::new(&self.fields[key])
+            .bg(self.palette.surface)
+            .border(self.palette.width())
+            .h(px(40.));
         if key == "Password" {
             input = input.mask_toggle()
         }
-        column().gap_1().child(muted(key)).child(input)
+        column().gap_1().child(self.palette.muted(key)).child(input)
     }
     fn form(&self, cx: &Context<Self>) -> Div {
+        let card = || self.palette.card().w(px(470.)).gap_4();
+        match self.screen{
+          Connect=>{
+            return card().child(title("Connect to Kitshn"))
+             .child(self.palette.muted("Use your signed-in Kitshn account. Choose a private Active Site with KV for your encrypted vault."))
+             .child(self.input("Private site card ID"))
+             .child(self.input("Shared vault card ID (optional)"))
+             .child(self.palette.button("proof","Use Kitshn passkey session","Use a passkey login for Kitshn operations.",if self.proof{Tone::On}else{Tone::Default},cx).on_click(cx.listener(|v,_,_,cx|{v.proof=!v.proof;cx.notify()})))
+             .child(self.button("connect","Save and connect",true,cx))
+             .when(std::env::var_os("KITPASS_URL").is_none()&&self.route.is_empty()&&!Appearance::path().is_some_and(|file|file.with_file_name("connection.json").exists()),|panel|panel.child(self.button("local","Try the local preview",false,cx)))
+          }
+          Connecting=>{
+            let panel=card().child(title("Kitshn")).child(self.palette.muted(if self.busy{"Contacting Kitshn…"}else{"Check your Kitshn connection."}));
+            return if self.busy {panel}else{panel.child(self.button("retry","Try again",true,cx))}
+          },
+          Setup|Device=>{
+            let setup=self.screen==Setup;
+            let mut panel=card()
+             .child(title(if setup{"Create your vault"}else{"Welcome back"}))
+             .child(self.palette.muted(if setup{"Use your Kitshn session and this computer’s secure key store. Save a recovery key to link other devices."}else{"Use your Kitshn session on this trusted computer."}))
+             .child(self.button(if setup{"setup"}else{"unlock"},"Continue with Kitshn",true,cx));
+            if setup {panel=panel.child(self.button("password","Use a master password instead",false,cx)).child(self.button("restore","Restore backup",false,cx))}
+            else{panel=panel.child(self.button("pair","Use recovery key",false,cx))}
+            return panel
+          },
+          _=>{}
+        }
         let (heading, description, action, label) = match self.screen {
+            Link => (
+                "Link this computer",
+                "Enter your recovery key once to trust this computer.",
+                "link",
+                "Link computer",
+            ),
+            RestoreDevice => (
+                "Restore your backup",
+                "Use the recovery key for this backup.",
+                "load",
+                "Restore",
+            ),
+            Rekey => (
+                "Replace vault keys",
+                "Only this computer will stay linked. Save the new recovery key to reconnect your other devices.",
+                "rekey",
+                "Replace keys",
+            ),
             Create => (
                 "Create your vault",
                 "Use at least 14 characters for your master password.",
@@ -490,11 +757,13 @@ impl Kitpass {
                 "Unlock vault",
             ),
         };
-        let mut form = card()
-            .w(px(420.))
+        let mut form = self
+            .palette
+            .card()
+            .w(px(458.))
             .gap_4()
             .child(title(heading))
-            .child(muted(description));
+            .child(self.palette.muted(description));
         for field in [
             "Recovery key",
             "Current password",
@@ -507,7 +776,7 @@ impl Kitpass {
         }
         let secondary = match self.screen {
             Unlock => self.button("reset", "Recovery key", false, cx),
-            Create => self.button("restore", "Restore backup", false, cx),
+
             _ => self.button("cancel", "Cancel", false, cx),
         };
         form.child(
@@ -529,7 +798,13 @@ impl Kitpass {
                     }))
                     .child(self.button("new", "+  New login", true, cx)),
             )
-            .child(Input::new(&self.fields["Search logins"]).cleanable(true));
+            .child(
+                Input::new(&self.fields["Search logins"])
+                    .cleanable(true)
+                    .bg(self.palette.surface)
+                    .border(self.palette.width())
+                    .h(px(44.)),
+            );
         let mut count = 0;
         for (i, item) in self.session["items"].as_array().unwrap().iter().enumerate() {
             let favorite = item["favorite"] == true;
@@ -543,26 +818,25 @@ impl Kitpass {
                 continue;
             }
             count += 1;
-            let mut entry = row()
+            let mut entry = self
+                .palette
+                .surface()
+                .flex()
+                .items_center()
+                .gap_3()
                 .id(("login", i))
-                .bg(rgb(0xffffff))
-                .rounded_xl()
-                .p_4()
+                .p_3()
                 .child(
-                    div()
-                        .rounded_lg()
-                        .bg(rgb(0xdff0da))
-                        .w(px(42.))
-                        .py_2()
-                        .text_center()
-                        .font_weight(FontWeight::BOLD)
-                        .child(
+                    self.palette
+                        .sticker(
                             text(&item["name"])
                                 .chars()
                                 .take(1)
                                 .collect::<String>()
                                 .to_uppercase(),
-                        ),
+                            i,
+                        )
+                        .w(px(42.)),
                 )
                 .child(
                     column()
@@ -575,46 +849,59 @@ impl Kitpass {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(text(&item["name"])),
                         )
-                        .child(
-                            muted(format!(
-                                "{}   ·   {}",
-                                text(&item["username"]),
-                                text(&item["origin"])
-                            ))
-                            .truncate(),
-                        ),
+                        .child(self.palette.muted(text(&item["username"])).truncate())
+                        .child(self.palette.muted(text(&item["origin"])).truncate()),
                 );
             for (action, label) in [
                 ("favorite", if favorite { "★" } else { "☆" }),
                 ("copy", "Copy password"),
+                ("recipients", "Share"),
                 ("detail", "Edit"),
             ] {
+                if action == "recipients" && !self.sharing {
+                    continue;
+                }
                 let id = text(&item["id"]);
                 entry = entry.child(
-                    div()
-                        .id((action, i))
-                        .text_sm()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0xe0efdd)))
+                    self.palette
+                        .button(
+                            (action, i),
+                            label,
+                            match action {
+                                "favorite" => {
+                                    if favorite {
+                                        "Remove from favorites."
+                                    } else {
+                                        "Add to favorites."
+                                    }
+                                }
+                                "detail" => "Edit this login.",
+                                "recipients" => "Give timed access through a Kitshn Wire.",
+                                _ => "Copy the password.",
+                            },
+                            if favorite && action == "favorite" {
+                                Tone::On
+                            } else {
+                                Tone::Default
+                            },
+                            cx,
+                        )
                         .on_click(cx.listener(move |view, _, w, cx| {
                             if !view.busy {
                                 view.selected = id.clone();
                                 view.perform(action, w, cx)
                             }
-                        }))
-                        .child(label),
+                        })),
                 );
             }
             list = list.child(entry);
         }
         if count == 0 {
             list = list.child(
-                card()
-                    .child(title("No logins here"))
-                    .child(muted("Add a login, import a CSV or adjust the search.")),
+                self.palette.card().child(title("No logins here")).child(
+                    self.palette
+                        .muted("Add a login, import a CSV or adjust the search."),
+                ),
             )
         }
         list
@@ -622,53 +909,79 @@ impl Kitpass {
 }
 impl Render for Kitpass {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut sidebar = column().w(px(205.)).h_full().p_5().bg(rgb(PINE)).child(
-            row()
-                .mb_6()
-                .text_color(rgb(0xffffff))
-                .child(
-                    div()
-                        .rounded_lg()
-                        .bg(rgb(LIME))
-                        .text_color(rgb(PINE))
-                        .px_2()
-                        .py_1()
-                        .font_weight(FontWeight::BOLD)
-                        .child("K·"),
-                )
-                .child(title("Kitpass")),
-        );
+        let p = self.palette;
+        let mut sidebar = column()
+            .gap_2()
+            .w(px(248.))
+            .id("sidebar")
+            .overflow_y_scroll()
+            .flex_none()
+            .h_full()
+            .p_4()
+            .bg(p.raised)
+            .border_r(p.width())
+            .border_color(p.border)
+            .child(
+                row()
+                    .mb_4()
+                    .child(p.sticker("K·", 2))
+                    .child(title("Kitpass")),
+            );
         if !self.session.is_null() && self.screen != RecoveryKey {
             for (action, label, active) in [
                 ("vault", "Logins", self.screen == Logins),
                 ("stars", "Favorites", self.screen == Favorites),
                 ("pick", "Import CSV", self.screen == Preview),
                 ("backup", "Encrypted backup", false),
-                ("change", "Change password", self.screen == Rotate),
+                (
+                    "keys",
+                    if self.session["device"] == true {
+                        "Replace vault keys"
+                    } else {
+                        "Switch to Kitshn"
+                    },
+                    self.screen == Rekey,
+                ),
             ] {
                 sidebar = sidebar.child(self.button(action, label, active, cx));
             }
+            if self.sharing {
+                sidebar =
+                    sidebar.child(self.button("shares", "Shared logins", self.screen == Shared, cx))
+            }
+            if self.session["device"] != true {
+                sidebar = sidebar.child(self.button(
+                    "change",
+                    "Change password",
+                    self.screen == Rotate,
+                    cx,
+                ))
+            }
             sidebar = sidebar
                 .child(div().flex_1())
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xd4e6db))
-                        .child("Locks after 5 min"),
-                )
+                .child(self.picker(cx))
+                .child(p.muted("Locks after 5 min").mt_2())
                 .child(self.button("lock", "Lock vault", false, cx));
         } else {
-            sidebar = sidebar.child(div().flex_1()).child(
-                div()
-                    .text_color(rgb(0xd4e6db))
-                    .text_sm()
-                    .child("Personal vault  /  Kitshn"),
-            );
+            sidebar = sidebar
+                .child(p.muted("KITSHN").font_weight(FontWeight::EXTRA_BOLD))
+                .child(p.muted(self.route.clone()).truncate())
+                .when(
+                    !self.busy
+                        && self.screen != Connect
+                        && self.session.is_null()
+                        && std::env::var_os("KITPASS_CARD").is_none()
+                        && std::env::var_os("KITPASS_URL").is_none(),
+                    |sidebar| sidebar.child(self.button("settings", "Connection", false, cx)),
+                )
+                .child(div().flex_1())
+                .child(self.picker(cx));
         }
         let content = match self.screen {
+            Share | Shared => self.access_panel(cx),
             Logins | Favorites => self.list(cx),
             Editor => {
-                let mut editor = card().child(
+                let mut editor = self.palette.card().child(
                     row()
                         .justify_between()
                         .child(title(if self.selected.is_empty() {
@@ -703,9 +1016,11 @@ impl Render for Kitpass {
                 }
                 editor.child(actions)
             }
-            Preview => card()
+            Preview => self
+                .palette
+                .card()
                 .child(title("Import preview"))
-                .child(muted(text(&self.preview["summary"])))
+                .child(self.palette.muted(text(&self.preview["summary"])))
                 .child(
                     row()
                         .child(self.button("import", "Add new only", true, cx))
@@ -717,41 +1032,60 @@ impl Render for Kitpass {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .map(|item| muted(text(item))),
+                        .map(|item| self.palette.muted(text(item))),
                 ),
-            RecoveryKey => card()
+            RecoveryKey => self
+                .palette
+                .card()
                 .child(title("Save your recovery key"))
-                .child(muted(
-                    "Keep this key offline. It gives access to your vault.",
-                ))
-                .child(div().text_sm().child(text(&self.session["code"])))
+                .child(
+                    self.palette
+                        .muted("Save this key offline. Kitpass will write the vault after you confirm."),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_family("JetBrains Mono")
+                        .bg(p.select)
+                        .text_color(p.selected_text)
+                        .child(text(&self.session["code"])),
+                )
                 .child(
                     row()
+                        .child(self.button("lock", "Cancel", false, cx))
                         .child(self.button("copy-key", "Copy key", false, cx))
                         .child(self.button("done", "I saved the key", true, cx)),
                 ),
             _ => self.form(cx),
         };
         let centered = self.session.is_null() || self.screen == RecoveryKey;
-        let mut body = column().flex_1().min_w_0().min_h_full().p_8();
+        let mut body = column().flex_1().min_w_0().min_h_full().p_5();
         if centered {
             body = body.items_center().justify_center()
         }
         body = body.child(content);
         if self.busy || !self.notice.is_empty() {
-            body = body.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                if self.busy {
-                    "Working…".into()
-                } else {
-                    self.notice.clone()
-                },
-            ))
+            body = body.child(
+                p.surface()
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if self.busy {
+                        "Working…".into()
+                    } else {
+                        self.notice.clone()
+                    }),
+            )
         }
         row()
             .gap_0()
             .size_full()
-            .text_color(rgb(PINE))
-            .bg(rgb(0xf4f7f3))
+            .text_color(p.text)
+            .font_family(Theme::global(cx).font_family.clone())
+            .text_size(px(18.))
+            .bg(p.canvas)
+            .child(p.dots())
             .child(sidebar)
             .child(
                 div()
@@ -769,7 +1103,9 @@ fn run(setup: fn(&mut Window, &mut Context<Kitpass>)) {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Light, None, cx);
+            cx.text_system()
+                .add_fonts(FONTS.into_iter().map(std::borrow::Cow::Borrowed).collect())
+                .expect("Kitpass fonts");
             let bounds = Bounds::centered(None, size(px(1020.), px(760.)), cx);
             let window = gpui_kit::open_window(
                 WindowOptions {
@@ -788,7 +1124,14 @@ fn run(setup: fn(&mut Window, &mut Context<Kitpass>)) {
                 },
             );
             window.detach_and_log_err(cx);
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            cx.on_window_closed(|cx, _| {
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    kp_clear()
+                }
+                cx.quit()
+            })
+            .detach();
             cx.activate(true);
         });
 }

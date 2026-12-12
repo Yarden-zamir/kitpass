@@ -1,0 +1,129 @@
+import { active } from "./session";
+import { useState } from "react";
+import { Button } from "./appearance";
+import { check, login, message, Problem, type Login } from "./model";
+import { access, type Target } from "./browser";
+type Row = { key: string; label: string; state: string; conditions: string[] };
+async function native(action: "list" | "read", key?: string) {
+  let result;
+  try {
+    result = await chrome.runtime.sendNativeMessage("com.kitshn.kitpass", {
+      action,
+      key,
+    });
+  } catch {
+    throw new Problem("Connect this extension with the Kitpass CLI first.");
+  }
+  check(result && !result.error, result?.error || "Check Kitshn access.");
+  return result;
+}
+export function SharedView({ page }: { page?: Target }) {
+  const [list, L] = useState<{ name: string; entries: Row[] }>(),
+    [busy, B] = useState(false),
+    [status, S] = useState(""),
+    [preview, P] =
+      useState<Pick<Login, "name" | "username" | "origin" | "id">>();
+  async function run(action: () => Promise<void>) {
+    B(true);
+    S("");
+    try {
+      await action();
+    } catch (e) {
+      P(undefined);
+      S(message(e));
+    } finally {
+      B(false);
+    }
+  }
+  async function useLogin(key: string, action: "preview" | "fill" | "copy") {
+    const item = login((await native("read", key)).item);
+    active();
+    check(item.id === key, "Refresh shared logins.");
+    const { id, name, origin, username } = item;
+    if (action === "preview") return P({ id, name, origin, username });
+    check(
+      preview?.id === id &&
+        preview.username === username &&
+        preview.origin === origin,
+      "The shared login changed. Review it again.",
+    );
+    if (action === "fill") {
+      check(page?.origin === origin, "Open the exact website to fill.");
+      await access(page, item);
+      S("Filled. Check the form before you submit.");
+    } else {
+      await navigator.clipboard.writeText(item.password);
+      S("Copied to clipboard.");
+    }
+  }
+  return (
+    <fieldset disabled={busy} className="tool">
+      <h1>Shared logins</h1>
+      <p>
+        Kitshn checks access each time. Shared passwords stay outside your
+        personal vault.
+      </p>
+      <Button
+        className="primary"
+        tip="List shared keys through Kitshn."
+        onClick={() =>
+          run(async () => {
+            P(undefined);
+            L(undefined);
+            L(await native("list"));
+          })
+        }
+      >
+        {list ? "Refresh access" : "Check Kitshn access"}
+      </Button>
+      {status && <p role="status">{status}</p>}
+      {!list ? (
+        <p>
+          To link Chrome, run <code>kitpass chrome {chrome.runtime.id}</code>{" "}
+          with your installed Kitpass CLI.
+        </p>
+      ) : (
+        <>
+          <h2>{list.name}</h2>
+          {!list.entries.length && <p>No shared logins.</p>}
+          {list.entries.map((row) => (
+            <div key={row.key}>
+              <Button
+                tip="Check access and show the website and username."
+                onClick={() => run(() => useLogin(row.key, "preview"))}
+              >
+                {row.label}
+              </Button>
+              <small>
+                {[row.state, ...row.conditions].filter(Boolean).join(" · ")}
+              </small>
+              {preview?.id === row.key && (
+                <>
+                  <p>
+                    {preview.name} · {preview.origin} · {preview.username}
+                  </p>
+                  <div className="actions">
+                    {page?.origin === preview.origin && (
+                      <Button
+                        tip="Fill this shared login."
+                        onClick={() => run(() => useLogin(row.key, "fill"))}
+                      >
+                        Fill
+                      </Button>
+                    )}
+                    <Button
+                      tip="Read this shared password from Kitshn now."
+                      onClick={() => run(() => useLogin(row.key, "copy"))}
+                    >
+                      Copy password
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
+        </>
+      )}
+    </fieldset>
+  );
+}
