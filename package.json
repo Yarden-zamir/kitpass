@@ -1,0 +1,32 @@
+{
+  "name": "kitpass",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "bun scripts/build.ts && bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/cli.ts --outfile dist/kitpass",
+    "start": "node scripts/local.mjs",
+    "desktop": "cargo run --manifest-path desktop/Cargo.toml",
+    "test": "bun test tests/core.test.ts",
+    "e2e": "node tests/flows.mjs",
+    "check": "tsc --noEmit",
+    "build:desktop": "cargo build --locked --release --manifest-path desktop/Cargo.toml && cp desktop/target/release/kitpass-desktop dist/",
+    "e2e:native": "KITPASS_NATIVE=1 node tests/flows.mjs"
+  },
+  "dependencies": {
+    "csv-parse": "7.0.3",
+    "lucide-react": "1.91.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/chrome": "0.3.10",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "playwright": "1.66.0",
+    "prettier": "3.10.2",
+    "typescript": "7.0.2"
+  }
+}
