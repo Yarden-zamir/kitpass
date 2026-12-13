@@ -45,7 +45,7 @@ export async function native<T>(
   if (action === "status" || action === "open")
     check(
       !KITPASS_STRONG || result.passkey,
-      "Use kitpass connect VAULT_ID --passkey.",
+      "Use kitpass connect --passkey.",
     );
   return result;
 }

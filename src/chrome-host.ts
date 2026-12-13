@@ -1,3 +1,4 @@
+import { catalogCommand } from "./catalog";
 // Only the explicitly registered Kitpass extension can use this host. No generic op forwarding.
 import { managed, passkey, shares } from "./native";
 import {
@@ -29,7 +30,10 @@ const replyLimit = 1024 * 1024;
 const host = "com.kitshn.kitpass";
 const registration = managed
   ? "Kitpass vault · " + managed
-  : "Kitpass shared logins";
+  : shares
+    ? "Kitpass shared logins"
+    : "Kitpass";
+const withSecrets = registration + " · Kitshn secrets";
 function folder() {
   check(
     ["darwin", "linux"].includes(process.platform),
@@ -43,19 +47,19 @@ function folder() {
     "NativeMessagingHosts",
   );
 }
-export function install(id: string) {
+export function install(id: string, secrets = false) {
   check(
     /^[a-p]{32}$/.test(id) && !!Bun.main.startsWith("/$bunfs/"),
     "Use the compiled CLI and the installed Kitpass extension ID.",
   );
-  check(managed || shares, "Run kitpass connect VAULT_ID first.");
+  check(managed || shares || secrets, "Run kitpass connect first.");
   const dir = folder();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(
     join(dir, host + ".json"),
     JSON.stringify({
       name: host,
-      description: registration,
+      description: secrets ? withSecrets : registration,
       path: process.execPath,
       type: "stdio",
       allowed_origins: ["chrome-extension://" + id + "/"],
@@ -81,9 +85,8 @@ type Command = {
   replace: boolean;
 };
 async function vaultCommand(input: Command) {
-  check(managed, "Run kitpass connect VAULT_ID first.");
+  check(managed, "Run kitpass connect first.");
   const { action, stamp, key } = input;
-  if (action === "vault.status") return { vault: managed, passkey };
   if (action === "vault.open") return summary(snapshot());
   let state;
   try {
@@ -166,13 +169,25 @@ export async function chromeHost(origin: string) {
         "Invalid Chrome request.",
       );
       const input = JSON.parse(read(count).toString());
-      if (manifest.description !== registration)
+      const secrets = manifest.description === withSecrets;
+      if (!secrets && manifest.description !== registration)
         return {
           error:
             "Vault connection changed. Register this extension with kitpass chrome again.",
           lock:
             input.action !== "vault.status" && input.action !== "vault.open",
         };
+      if (input.action === "vault.status" && (secrets || managed))
+        return { vault: managed, passkey, secrets };
+      if (
+        ["vault.catalog", "vault.secret", "vault.wire-request"].includes(
+          input.action,
+        )
+      ) {
+        check(secrets, "Link Chrome with --secrets to browse Kitshn cards.");
+        return catalogCommand({ ...input, action: input.action.slice(6) });
+      }
+      check(managed || shares, "Connect a vault first.");
       if (input.action?.startsWith("vault.")) {
         try {
           return await vaultCommand(input);

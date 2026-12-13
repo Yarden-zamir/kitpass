@@ -95,6 +95,7 @@ function checkSettings() {
   check(!settings.invalid, "Set up Kitshn with kitpass connect.");
 }
 // The joined CLI owns Kitshn credentials. Never echo its output or put input in argv.
+export class ApprovalPending extends Problem {}
 export function op(name: string, input: object, strong = passkey) {
   checkSettings();
   const path = (process.env.PATH ?? "")
@@ -124,7 +125,7 @@ export function op(name: string, input: object, strong = passkey) {
     const link = proc.stderr?.match(
       /https:\/\/[a-z0-9.-]+(?::\d+)?\/ask\/[a-z0-9_-]+/i,
     )?.[0];
-    throw new Problem(
+    throw new ApprovalPending(
       "Waiting for Kitshn approval. " + (link ?? "Check your Kitshn requests."),
     );
   }

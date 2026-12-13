@@ -1,3 +1,4 @@
+const BACKGROUND_TEST: bool = false;
 include!("view.rs");
 fn main() {
     if std::env::args_os()

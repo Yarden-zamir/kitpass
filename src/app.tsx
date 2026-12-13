@@ -1,3 +1,4 @@
+import type { Catalog } from "./catalog";
 import { native, nativeVault, type ManagedView } from "./browser";
 import {
   active as checkActive,
@@ -14,6 +15,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Users,
+  Library,
   ArrowRight,
   Copy,
   Download,
@@ -322,8 +324,11 @@ function GateForm({
 
 function App() {
   const [managed, setManaged] = useState<ManagedView>();
+  const [catalog, setCatalog] = useState<Catalog>();
+  const [secretQuery, filterSecrets] = useState("");
   const [connection, setConnection] = useState<{
-    vault: string;
+    vault?: string;
+    secrets: boolean;
     passkey: boolean;
   }>();
   const csv = useRef("");
@@ -430,10 +435,16 @@ function App() {
           try {
             sessionStorage.setItem(
               "kitpass.lockReason",
-              error.message.startsWith("Save unconfirmed.")
-                ? error.message.split(" operations returned.")[0] +
+              catalog
+                ? error.message.includes("login --passkey")
+                  ? "Run kitshn login --passkey and reopen Kitshn secrets."
+                  : error.message.startsWith("Kitshn is paused")
+                    ? "Kitshn is paused. Try again after access resumes."
+                    : "Access changed. Reopen Kitshn secrets."
+                : error.message.startsWith("Save unconfirmed.")
+                  ? error.message.split(" operations returned.")[0] +
                     " operations returned. Check saved logins before retry."
-                : "Access or vault changed. Unlock again and check saved logins.",
+                  : "Access or vault changed. Unlock again and check saved logins.",
             );
           } catch {
             /* Lock even if the browser disallows session storage. */
@@ -471,11 +482,11 @@ function App() {
     });
   }
   useEffect(() => {
-    if (notice) {
+    if (notice && !catalog) {
       const id = setTimeout(() => N(""), 2400);
       return () => clearTimeout(id);
     }
-  }, [notice]);
+  }, [notice, catalog]);
   useEffect(() => {
     void task(async () => {
       T(await target());
@@ -511,7 +522,7 @@ function App() {
     });
   }, []);
   useEffect(() => {
-    if (!vault && !pending && !managed) return;
+    if (!vault && !pending && !managed && !catalog) return;
     const expire = () => {
       if (Date.now() - activity.current >= timeout) {
         if (extension && (managed || vault)) {
@@ -556,7 +567,7 @@ function App() {
       window.removeEventListener("pointerdown", active);
       document.removeEventListener("visibilitychange", expire);
     };
-  }, [vault, busy, pending, managed]);
+  }, [vault, busy, pending, managed, catalog]);
 
   function prepare({ vault, code }: { vault: Vault; code: string }) {
     activity.current = Date.now();
@@ -727,6 +738,170 @@ function App() {
       )}
     </>
   );
+  function browse(strong = catalog?.strong ?? connection?.passkey) {
+    void task(async () => {
+      const result = await native<{ catalog: Catalog }>("catalog", {
+        strong,
+        scope: strong && !catalog?.strong ? undefined : catalog?.scope,
+      });
+      activity.current = Date.now();
+      setCatalog(result.catalog);
+    });
+  }
+  const browseButton = connection?.secrets && (
+    <Button
+      aria-label="Kitshn secrets"
+      disabled={busy}
+      tip="List visible secret names across Kitshn cards."
+      onClick={() => browse()}
+    >
+      <Library />
+      <span>Kitshn secrets</span>
+    </Button>
+  );
+  if (nativeVault && catalog) {
+    const rows = catalog.entries.filter((row) =>
+      [row.room, row.card, row.cardId, row.key, row.access].some((value) =>
+        value.toLowerCase().includes(secretQuery.trim().toLowerCase()),
+      ),
+    );
+    return (
+      <main className="gate catalog">
+        <section>
+          <div className="row mast">
+            {brand}
+            <Appearance />
+            {expand}
+            <Button
+              aria-label="Lock"
+              className="icon"
+              tip="Lock Kitpass."
+              onClick={() => void lock()}
+            >
+              <Lock />
+            </Button>
+          </div>
+          <fieldset disabled={busy}>
+            <div className="row">
+              <h1>Kitshn secrets</h1>
+              <Button
+                tip="Close the list."
+                onClick={() => {
+                  setCatalog(undefined);
+                  filterSecrets("");
+                  N("");
+                  E("");
+                }}
+              >
+                Back
+              </Button>
+            </div>
+            <p>
+              {catalog.displayName} ·{" "}
+              {catalog.strong ? "Passkey" : "Kitshn session"}
+            </p>
+            <div className="row">
+              <input
+                type="search"
+                aria-label="Search secrets"
+                placeholder="Search secrets"
+                value={secretQuery}
+                onChange={(e) => filterSecrets(e.target.value)}
+              />
+              <Button
+                className="icon"
+                aria-label="Refresh secrets"
+                tip="Refresh access."
+                onClick={() => browse()}
+              >
+                <RefreshCw />
+              </Button>
+            </div>
+            {feedback}
+            {!catalog.entries.length ? (
+              <p>
+                No visible secrets. Check your Kitshn Member and Wires. This
+                list excludes plain values and saved logins.
+              </p>
+            ) : !rows.length ? (
+              <p>No matches.</p>
+            ) : null}
+            {rows.map((row) => {
+              const request = row.access === "View only";
+              const proof = row.access.startsWith("Passkey");
+              return (
+                <div
+                  className="secret-row"
+                  key={JSON.stringify([row.cardId, row.key])}
+                >
+                  <div>
+                    <strong>{row.key || "Key names hidden"}</strong>
+                    <p>
+                      {row.room} / {row.card}
+                    </p>
+                    <small>{row.access}</small>
+                  </div>
+                  <Button
+                    tip={
+                      request
+                        ? "Copy a request for the card owner. This sends nothing."
+                        : proof
+                          ? "Refresh with a Kitshn passkey session."
+                          : "Read once through Kitshn. Repeat after approval."
+                    }
+                    onClick={() =>
+                      proof
+                        ? browse(true)
+                        : void task(async () => {
+                            const result = await native<{
+                              copy?: string;
+                              notice?: string;
+                            }>(request ? "wire-request" : "secret", {
+                              strong: catalog.strong,
+                              scope: catalog.scope,
+                              access: row.access,
+                              cardId: row.cardId,
+                              secretKey: row.key,
+                            });
+                            checkActive();
+                            if (result.notice) return N(result.notice);
+                            check(
+                              typeof result.copy === "string",
+                              "No result.",
+                            );
+                            await copy(result.copy);
+                            N(
+                              request
+                                ? "Request copied. Send it to the card owner. No Ask was sent."
+                                : "Secret copied to clipboard.",
+                            );
+                          })
+                    }
+                  >
+                    {request
+                      ? "Copy request"
+                      : proof
+                        ? "Use passkey"
+                        : row.access === "Ask"
+                          ? "Request & copy"
+                          : "Copy secret"}
+                  </Button>
+                </div>
+              );
+            })}
+            {!catalog.strong && (
+              <Button
+                tip="Check your Kitshn passkey session."
+                onClick={() => browse(true)}
+              >
+                Use passkey session
+              </Button>
+            )}
+          </fieldset>
+        </section>
+      </main>
+    );
+  }
   if (nativeVault && !managed)
     return (
       <main className="gate">
@@ -737,11 +912,10 @@ function App() {
             {expand}
           </div>
           <fieldset disabled={busy}>
-            <h1>{connection ? "Welcome back" : "Connect to Kitshn"}</h1>
-            {connection ? (
+            <h1>{connection?.vault ? "Welcome back" : "Connect to Kitshn"}</h1>
+            {connection?.vault ? (
               <>
                 <p>
-                  {connection.vault} ·{" "}
                   {connection.passkey
                     ? "Use your Kitshn passkey session."
                     : "Use your signed-in Kitshn account."}
@@ -758,6 +932,11 @@ function App() {
                     : "Continue with Kitshn"}
                 </Button>
               </>
+            ) : connection?.secrets ? (
+              <p>
+                Browse cards with your Kitshn account. You can connect a login
+                vault later.
+              </p>
             ) : busy ? (
               <p>Checking Kitpass…</p>
             ) : (
@@ -767,6 +946,10 @@ function App() {
                   extension from the terminal.
                 </p>
                 <code>kitpass chrome {chrome.runtime.id}</code>
+                <p>
+                  To browse secrets across cards, add <code>--secrets</code>.
+                  This also works without a vault.
+                </p>
                 <Button
                   className="primary"
                   tip="Check the native connection."
@@ -776,6 +959,7 @@ function App() {
                 </Button>
               </>
             )}
+            {browseButton}
             {feedback}
           </fieldset>
         </section>
@@ -961,7 +1145,10 @@ function App() {
             <Lock />
           </Button>
         </div>
-        <nav>{nav}</nav>
+        <nav>
+          {nav}
+          {browseButton}
+        </nav>
         <div className="lower">
           <footer data-tip="The vault locks after five minutes of inactivity.">
             <ShieldCheck />

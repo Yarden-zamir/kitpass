@@ -1,3 +1,4 @@
+import { catalogCommand, type CatalogCommand } from "./catalog";
 import { managed, passkey, connection } from "./native";
 import {
   snapshot,
@@ -36,6 +37,7 @@ import {
 import {
   directory,
   vaults,
+  selectedVault,
   shared,
   share,
   revoke,
@@ -47,11 +49,11 @@ import { openDevice, trust, route, shares, daemon, configure } from "./native";
 import { update } from "./kitshn";
 
 // One request per child process. Only the desktop process keeps the session between calls.
-type Action = {
+type Action = CatalogCommand & {
   action: string;
   route: string;
   grant: Grant;
-  vaultId: string;
+  choice: string;
   strong: boolean;
   previewSite: boolean;
   key?: string;
@@ -73,6 +75,8 @@ export async function desktop() {
   );
   const input: Action = JSON.parse(await Bun.stdin.text());
   const { action, pass, again, old, path, id } = input;
+  if (["catalog", "secret", "wire-request"].includes(action))
+    return catalogCommand(input);
   if (action === "generate") return { generated: generate() };
   if (action === "vaults") return { vaults: vaults(input.strong) };
   if (action === "connect") {
@@ -82,7 +86,11 @@ export async function desktop() {
         !process.env.KITPASS_URL,
       "Remove environment overrides first.",
     );
-    configure(input.vaultId, undefined, input.strong);
+    configure(
+      selectedVault(input.choice, input.strong),
+      undefined,
+      input.strong,
+    );
     return { connected: true };
   }
   if (managed && action === "status")

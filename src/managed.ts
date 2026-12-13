@@ -10,7 +10,7 @@ import {
   type Login,
 } from "./model";
 import { managed, op, passkey } from "./native";
-import { context, keyPattern, readers, grantsLogin } from "./sharing";
+import { cardName, context, keyPattern, readers, grantsLogin } from "./sharing";
 import { backup, createDevice, unlock, managedBackupLimit } from "./vault";
 
 const restoreKey = "KITPASS_RESTORE";
@@ -21,7 +21,7 @@ const backupKey = (id: string) => "KITPASS_BACKUP_" + id.toUpperCase();
 const digest = (data: unknown) =>
   new Bun.CryptoHasher("sha256").update(JSON.stringify(data)).digest("hex");
 function authority() {
-  check(managed, "Connect a Kitshn vault with kitpass connect VAULT_ID.");
+  check(managed, "Connect a Kitshn vault with kitpass connect.");
   const { map, card, wires } = context();
   const owner = card.grants.some(
     (g) =>
@@ -58,7 +58,7 @@ function authority() {
         .filter((g) => g.endsAt === null || g.endsAt > Date.now())
         .flatMap((g) => g.ops ?? []),
     ),
-    name: card.name,
+    name: cardName(card),
     member: map.viewer.memberId,
     readers: readers(card).map((g) => g.name),
   };

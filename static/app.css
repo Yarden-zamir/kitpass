@@ -863,3 +863,32 @@ article .notes {
     transition: none !important;
   }
 }
+.gate.catalog {
+  align-items: start;
+}
+.gate.catalog > section {
+  width: min(40rem, 100%);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.catalog input {
+  flex: 1;
+  min-width: 0;
+}
+.secret-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-top: 0.85rem;
+  border-top: var(--line);
+}
+.secret-row strong {
+  font: 700 0.95rem var(--mono);
+}
+.secret-row button {
+  flex: none;
+}
+.secret-row p {
+  font-size: 0.85rem;
+}

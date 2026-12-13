@@ -1,3 +1,4 @@
+import { catalog, useSecret } from "./catalog";
 import { managed, daemon } from "./native";
 import {
   snapshot,
@@ -46,15 +47,19 @@ import {
   removeShared,
   requestStatus,
   vaults,
+  selectedVault,
   keyAction,
 } from "./sharing";
 import { connection, configure, trust, openDevice } from "./native";
 
 const help = `Kitpass · encrypted logins for Kitshn
 
-  kitpass chrome EXTENSION_ID  Connect the trusted Kitpass extension to this vault
+  kitpass chrome EXTENSION_ID [--secrets]  Link Chrome, optionally across cards
+  kitpass secrets [--passkey]  List visible Kitshn secrets and access
+  kitpass secret "Room / Card" KEY [--passkey]  Pipe one secret or start a Kitshn Ask
+  kitpass wire-request "Room / Card" [KEY] [--passkey]  Draft a request for the owner
   kitpass vaults [--passkey]   Find private Kitshn vaults and shared logins
-  kitpass connect VAULT_ID [--passkey]  Use a private Kitshn vault
+  kitpass connect [--passkey]  Choose a login vault by Room and name
   kitpass connect-site CARD [SHARES] [--passkey]  Use independent encryption
   kitpass restore FILE          Restore a Kitshn backup to its empty vault
   kitpass stop-restore          Stop an interrupted restore and keep saved entries
@@ -139,8 +144,12 @@ const clean = (s: string) => s.replace(/[\p{Cc}\p{Cf}]/gu, "");
 async function main() {
   if (cmd === "--version") return console.log(version);
   if (cmd?.startsWith("chrome-extension://")) return await chromeHost(cmd);
-  if (cmd === "chrome" && arg && !extra.length) {
-    install(arg);
+  if (
+    cmd === "chrome" &&
+    arg &&
+    (!extra.length || (extra.length === 1 && extra[0] === "--secrets"))
+  ) {
+    install(arg, extra.length === 1);
     return console.log("Linked the Kitpass extension.");
   }
   if (cmd === "--desktop") {
@@ -152,18 +161,85 @@ async function main() {
     return;
   }
   if (!cmd || ["help", "-h", "--help"].includes(cmd)) return console.log(help);
+  if (cmd === "secrets" || cmd === "secret" || cmd === "wire-request") {
+    const args = process.argv.slice(3);
+    const strong = args.at(-1) === "--passkey";
+    if (strong) args.pop();
+    if (cmd === "secrets") {
+      check(!args.length, "Use kitpass secrets [--passkey].");
+      const list = catalog(strong);
+      if (!list.entries.length)
+        console.log(
+          "No visible Kitshn secrets. Check the signed-in Member and Wires.",
+        );
+      for (const row of list.entries)
+        console.log(
+          [row.room + " / " + row.card, row.key || "—", row.access]
+            .map(clean)
+            .join("  "),
+        );
+      return;
+    }
+    const request = cmd === "wire-request";
+    check(
+      args.length === 2 || (request && args.length === 1),
+      "Select a card and key from kitpass secrets.",
+    );
+    check(
+      request || !process.stdout.isTTY,
+      "Pipe the secret to a trusted tool.",
+    );
+    const list = catalog(strong);
+    const matching = new Set(
+      list.entries
+        .filter((row) =>
+          [row.cardId, row.card, row.room + " / " + row.card].includes(args[0]),
+        )
+        .map((row) => row.cardId),
+    );
+    check(
+      matching.size === 1,
+      "Choose one visible card by name or Room / Card.",
+    );
+    const result = useSecret(list, [...matching][0], args[1] ?? "", request);
+    if (result.notice) throw new Problem(result.notice);
+    check(typeof result.copy === "string", "No result.");
+    if (request) return console.log(clean(result.copy));
+    return output(result.copy);
+  }
   if (cmd === "vaults" && !extra.length && (!arg || arg === "--passkey")) {
     for (const card of vaults(arg ? true : undefined))
-      console.log(clean([card.id, card.room, card.name].join("  ")));
+      console.log(
+        process.stdout.isTTY
+          ? clean(card.room + " / " + card.name)
+          : [card.id, card.room, card.name].map(clean).join("  "),
+      );
     return;
   }
   if (cmd === "connect" || cmd === "connect-site") {
     const args = process.argv.slice(3);
     const strong = args.at(-1) === "--passkey";
     if (strong) args.pop();
+    if (cmd === "connect" && !args.length) {
+      const choices = vaults(strong);
+      check(
+        choices.length,
+        "No eligible login vaults. Use kitpass secrets to browse cards.",
+      );
+      for (const [i, card] of choices.entries())
+        process.stderr.write(
+          clean(i + 1 + ". " + card.room + " / " + card.name) + "\n",
+        );
+      const n = Number(await prompt("Choose a vault number"));
+      check(
+        Number.isSafeInteger(n) && choices[n - 1],
+        "Choose a listed vault.",
+      );
+      args.push(selectedVault(choices[n - 1].choice, strong));
+    }
     check(
       args.length === 1 || (cmd === "connect-site" && args.length === 2),
-      "Use kitpass connect VAULT_ID [--passkey].",
+      "Use kitpass connect [--passkey].",
     );
     configure(args[0], args[1], strong, cmd === "connect-site");
     return console.log("Saved the Kitshn connection. Restart the app.");
@@ -258,10 +334,7 @@ async function main() {
       state.stamp,
     );
   }
-  check(
-    daemon || process.env.KITPASS_URL,
-    "Run kitpass connect VAULT_ID first.",
-  );
+  check(daemon || process.env.KITPASS_URL, "Run kitpass connect first.");
   const sync = connection();
   const previous = await sync();
   const { box } = previous;

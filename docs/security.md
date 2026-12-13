@@ -21,6 +21,27 @@ Kitpass checks the caller, deployment zone, explicit server override, card, pass
 
 Backups use the format 2 encryption below. The original card holds the wrapping key under `KITPASS_BACKUP_<id>`. The backup never includes this key. Without the card and matching key the file cannot restore data. During restore, `KITPASS_RESTORE` holds a backup ID and random nonce. These give retries stable new IDs. Kitpass checks all existing records against the backup before it resumes. It removes the marker after verification. If another writer changes the data, inspect the card before further writes. Stop restore removes only the progress marker. It keeps all entries already written. A new restore still requires an empty vault.
 
+## Kitshn secrets across cards
+
+Opening Secrets uses `state.read` and `deploy.context`. Neither operation reads secret values into Kitpass. The second operation can name more keys than the map shows. Kitpass only displays a name with a list grant, a direct read grant, visible key metadata or an explicit per-key Wire. A Wire can name a key even if the deployment index omits the card. A Wire alone cannot prove that the key still exists. A card with hidden names can appear without a key. A plain value never qualifies for a secret read.
+
+A card with a narrow Wire can fall outside the deployment index. Kitpass falls back to `secrets.list` for a direct list or wildcard read grant only when the current grants exclude all plain-value reads. It keeps encrypted key names only. If the same Member can also read plain values and the card stays outside the index, Kitpass can miss keys. An exact read Wire still supplies the key name. Kitpass skips known empty approver groups. Kitshn decides when group membership is hidden.
+
+| Access at refresh | Browse | Copy or request | Lock or retry |
+| --- | --- | --- | --- |
+| Direct | Show the key | Read one key | Recheck access before each copy |
+| Ask required | Show a visible key | Request one read, or use an existing approval | Repeat after one-time or timed approval. A pending Ask stays in Kitshn |
+| View only | Show the visible key or card | Draft an owner request without a read | Refresh after the owner adds a Wire |
+| Passkey required | Show the passkey action | Refresh under the passkey session | A failed upgrade keeps the original list. Select the key again after success |
+| Expired or revoked | Omit the grant | Reject a stale selection | Reopen and check remaining Wires |
+| Paused, disconnected or identity changed | Refuse access or show the new Member on refresh | Reject a stale selection | Discard the old view and reopen |
+
+The login vault picker shows eligible cards by Room and rechecks the selected card, Member, zone and reader names before it saves a connection. It stores the card ID internally.
+
+The native clients recheck the Member, zone, explicit server override, passkey route and visible list before each action. Kitshn checks the final read. The calls are separate. A concurrent account change between calls has no atomic identity check. A clipboard failure after an approved read can consume a one-shot approval.
+
+Only the default Chrome build supports this view. The native host requires explicit `--secrets` registration. The extension is trusted to read individual secrets across cards with that permission. Lock clears the UI. It does not revoke that permission or end the Kitshn session. Chrome uses the system clipboard without automatic expiry. The desktop uses the same clipboard protections as saved logins. The web app has no access to this interface.
+
 ## Independent Active Site vaults
 
 Kitpass stores one versioned JSON value. Personal mode uses `/_kitshn/kv/me/kitpass` under the site's signed-in principal. Dedicated card mode uses `site.kv_get` and `site.kv_set` in the joined CLI and `/_kitshn/kv/kitpass` in browsers. Card mode uses the card-wide key. Give it a separate private site. A viewer can read ciphertext and a writer can replace it. Kitpass never moves a vault between scopes on its own. Kitpass sends a complete encrypted snapshot with each write. It sends Kitshn's CSRF header and a version precondition. A conflict requires a fresh read. A network failure can leave the result of a write unknown. Reopen the vault and verify its contents before you retry.

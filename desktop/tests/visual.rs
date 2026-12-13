@@ -1,3 +1,4 @@
+const BACKGROUND_TEST: bool = cfg!(target_os = "macos");
 include!("../src/view.rs");
 
 fn main() {
@@ -10,7 +11,7 @@ fn main() {
         let device = std::env::var_os("KITPASS_TEST_DEVICE").is_some();
         cx.spawn_in(w, async move |this, cx| {
             let mut step = if std::env::var_os("KITPASS_TEST_MANAGED").is_some() {
-                -2
+                -5
             } else {
                 0
             };
@@ -20,6 +21,10 @@ fn main() {
                     .timer(Duration::from_millis(160))
                     .await;
                 cx.update(|w, cx| {
+                    if BACKGROUND_TEST {
+                        assert!(!w.is_window_active(), "The test window took focus");
+                        assert!(!w.is_visible(), "The test window became visible");
+                    }
                     w.refresh();
                     w.draw(cx).clear(cx);
                 })
@@ -37,6 +42,22 @@ fn main() {
                                     .unwrap();
                             }
                             match step {
+                                -5 => {
+                                    assert!(v.screen == Connect);
+                                    v.proof = true;
+                                    v.perform("catalog", w, cx)
+                                }
+                                -4 => {
+                                    assert!(v.screen == Secrets && v.session.is_null());
+                                    assert_eq!(v.directory["entries"][0]["key"], "APPROVAL");
+                                    v.field("Search secrets", "approval".into(), false, w, cx);
+                                    v.perform("secret", w, cx)
+                                }
+                                -3 => {
+                                    assert!(v.notice.contains("Waiting for Kitshn approval"));
+                                    v.perform("lock", w, cx);
+                                    assert!(v.directory.is_null());
+                                }
                                 -2 => {
                                     assert!(v.screen == Connect);
                                     v.proof = true;
@@ -44,8 +65,10 @@ fn main() {
                                 }
                                 -1 => {
                                     assert_eq!(v.vaults.len(), 1);
-                                    let id = text(&v.vaults[0]["id"]);
-                                    v.field("Vault card ID", id, false, w, cx);
+                                    assert!(v.screen == VaultPicker);
+                                    assert_eq!(v.vaults[0]["name"], "Shared logins");
+                                    assert!(v.fields.contains_key("Search vaults or Rooms"));
+                                    v.selected = text(&v.vaults[0]["choice"]);
                                     v.perform("connect", w, cx)
                                 }
                                 0 => {

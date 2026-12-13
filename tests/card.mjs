@@ -67,6 +67,35 @@ const state = {
   myAsks: [],
   asksToAnswer: [],
 };
+const makeGrant = (ops, extra = {}) => ({ ...store.grants[0], ops, ...extra });
+const toolsCard = {
+  ...store,
+  id: "tools",
+  name: "Build tools",
+  capabilities: {},
+  grants: [
+    makeGrant(null, { level: "view" }),
+    makeGrant(["secrets.list", "secrets.read.DIRECT"], { on: "room:room" }),
+    makeGrant(["secrets.read.APPROVAL"], { asks: "approver" }),
+    makeGrant(["secrets.read.PROOF"], { needsPasskey: true }),
+    makeGrant(["secrets.read.LOCKED"], { endsAt: now - 1 }),
+    makeGrant(["secrets.read.LOCKED"], { leafId: "someone-else" }),
+  ],
+};
+const hidden = {
+  ...toolsCard,
+  id: "hidden",
+  name: "Design",
+  grants: [makeGrant(null, { level: "view" })],
+};
+const single = {
+  ...toolsCard,
+  id: "single",
+  name: "Release",
+  grants: [makeGrant(["secrets.read.ONE"], { asks: "approver" })],
+};
+let approved = false;
+if (managed) state.cards.push(toolsCard, hidden, single);
 const api = createServer(async (req, res) => {
   if (req.method !== "POST") return res.writeHead(404).end();
   const chunks = [];
@@ -90,6 +119,44 @@ const api = createServer(async (req, res) => {
   if (deny) return refuse();
   if (ask) return send({ ok: false, askId: "test-ask" });
   if (op === "state.read") return ok(state);
+  if (op === "deploy.context")
+    return ok({
+      stores: {
+        tools: {
+          secrets: [
+            "DIRECT",
+            "LOCKED",
+            "APPROVAL",
+            "PROOF",
+            "KITPASS_BACKUP_X",
+            "KITPASS_RESTORE",
+            "preview:OTHER",
+          ],
+          values: ["PLAIN"],
+        },
+        hidden: { secrets: ["HIDDEN_NAME"], values: [] },
+        shared: { secrets: [...secrets.keys()], values: [] },
+        unseen: { secrets: ["INVISIBLE"], values: [] },
+      },
+    });
+  if (op === "secrets.list" && body.cardId === "narrow")
+    return ok({
+      keys: [
+        { key: "LIMITED", secret: true },
+        { key: "PLAIN", secret: false },
+      ],
+    });
+  if (op === "secrets.read" && body.cardId === "tools") {
+    if (body.key === "APPROVAL") {
+      if (!approved) return send({ ok: false, askId: "approval" });
+      approved = false;
+    } else if (
+      body.key !== "DIRECT" &&
+      !(body.key === "PROOF" && req.url.startsWith("/op/passkey/"))
+    )
+      return refuse();
+    return ok({ value: "synthetic-login-value" });
+  }
   if (op === "action.run") {
     assert.equal(body.action, "sample_check");
     assert.equal(body.detach, true);
@@ -219,14 +286,121 @@ try {
     delete env.KITPASS_URL;
     delete env.KITPASS_CARD;
     delete env.KITPASS_SHARES;
+    const expected = [
+      "Personal / Build tools  APPROVAL  Ask",
+      "Personal / Build tools  DIRECT  Copy",
+      "Personal / Build tools  LOCKED  View only",
+      "Personal / Build tools  PROOF  Passkey",
+      "Personal / Design  —  View only",
+      "Personal / Release  ONE  Ask",
+    ].join("\n");
+    assert.equal(await cli(["secrets"]), expected);
+    assert.deepEqual(
+      calls.map((c) => c.op),
+      ["state.read", "deploy.context"],
+    );
+    assert.match(
+      await cli(["secret", "tools", "LOCKED"], [], true),
+      /View only/,
+    );
+    assert.match(await cli(["secret", "tools", "PROOF"], [], true), /passkey/);
+    assert.equal(
+      await cli(["wire-request", "tools", "LOCKED"]),
+      'Please grant Kitshn Member member an approval Wire at control level for secrets.read.LOCKED only on "Personal / Build tools".',
+    );
+    assert.match(await cli(["wire-request", "hidden"]), /secrets.list only/);
+    for (const key of [
+      "PLAIN",
+      "KITPASS_RESTORE",
+      "KITPASS_BACKUP_X",
+      "UNKNOWN",
+    ])
+      await cli(["secret", "tools", key], [], true);
+    await cli(["secret", "hidden", "HIDDEN_NAME"], [], true);
+    assert(!calls.some((c) => c.op === "secrets.read"));
+    assert.equal(
+      await cli(["secret", "Personal / Build tools", "DIRECT"]),
+      "synthetic-login-value",
+    );
+    assert.match(
+      await cli(["secret", "tools", "APPROVAL"], [], true),
+      /Waiting for Kitshn approval/,
+    );
+    approved = true;
+    assert.equal(
+      await cli(["secret", "tools", "APPROVAL"]),
+      "synthetic-login-value",
+    );
+    assert(!approved);
+    assert.equal(calls.filter((c) => c.op === "secrets.read").length, 3);
+    assert.equal(
+      await cli(["secret", "tools", "PROOF", "--passkey"]),
+      "synthetic-login-value",
+    );
+    assert(calls.slice(-3).every((c) => c.path.startsWith("/op/passkey/")));
+    calls.length = 0;
+    state.pauseMode = "pause";
+    assert.match(await cli(["secrets"], [], true), /paused/);
+    state.pauseMode = "off";
+    const narrow = { ...toolsCard, id: "narrow", name: "Narrow", grants: [] };
+    state.cards.push(narrow);
+    for (const pattern of ["secrets.list", "secrets.read.*", "secrets.*"]) {
+      narrow.grants = [makeGrant([pattern])];
+      assert.match(
+        await cli(["secrets"]),
+        new RegExp(
+          "Personal / Narrow  LIMITED  " +
+            (pattern === "secrets.list" ? "View only" : "Copy"),
+        ),
+      );
+      assert.equal(calls.at(-1).op, "secrets.list");
+      narrow.grants = [makeGrant([pattern], { needsPasskey: true })];
+      assert.match(await cli(["secrets"]), /Personal \/ Narrow  —  Passkey/);
+      assert.equal(calls.at(-1).op, "deploy.context");
+    }
+    narrow.grants = [makeGrant(["secrets.list", "values.read.HIDDEN"])];
+    await cli(["secrets"]);
+    assert.equal(calls.at(-1).op, "deploy.context");
+    state.cards.pop();
+    state.members.push({ kind: "set", id: "empty", memberIds: [] });
+    toolsCard.grants.push(
+      makeGrant(["secrets.read.LOCKED"], { asks: "empty" }),
+    );
+    assert.equal(await cli(["secrets"]), expected);
+    toolsCard.grants.pop();
+    state.members.pop();
     assert.equal(await cli(["vaults"]), "shared  Personal  Shared logins");
-    await cli(["connect", "shared"]);
+    await cli(["connect"], ["2"], true);
+    const picker = async (input) =>
+      JSON.parse(await cli(["--desktop"], [JSON.stringify(input)]));
+    const { vaults: options } = await picker({
+      action: "vaults",
+      strong: false,
+    });
+    assert.equal(options.length, 1);
+    store.publicView = true;
+    assert.deepEqual(
+      (await picker({ action: "vaults", strong: false })).vaults,
+      [],
+    );
+    assert.match(
+      (
+        await picker({
+          action: "connect",
+          strong: false,
+          choice: options[0].choice,
+        })
+      ).error,
+      /changed/,
+    );
+    store.publicView = false;
+    await cli(["connect"], ["1"]);
     assert.equal(await cli(["list"]), "");
     assert(
       calls.length && calls.every((c) => !c.path.startsWith("/op/passkey/")),
     );
     calls.length = 0;
-    await cli(["connect", "shared", "--passkey"]);
+    await cli(["connect", "--passkey"], ["1"]);
     assert.deepEqual(
       JSON.parse(readFileSync(join(root, "connection.json"), "utf8")),
       { vault: "shared", passkey: true },
@@ -473,10 +647,71 @@ try {
       assert.equal(data.readUInt32LE(), data.length - 4);
       return JSON.parse(data.subarray(4).toString());
     };
+    if (managed) {
+      env.KITPASS_CONFIG_DIR = join(root, "no-vault");
+      await cli(["chrome", id, "--secrets"]);
+      assert.deepEqual(await host({ action: "vault.status" }), {
+        secrets: true,
+        passkey: false,
+      });
+      assert((await host({ action: "vault.open" })).error);
+      const solo = await host({ action: "vault.catalog", strong: true });
+      assert(solo.catalog.entries.some((row) => row.key === "APPROVAL"));
+      deny = true;
+      const upgrade = await host({ action: "vault.catalog", strong: true });
+      assert.equal(upgrade.lock, false);
+      assert.match(upgrade.error, /login --passkey/);
+      assert(
+        (
+          await host({
+            action: "vault.catalog",
+            strong: true,
+            scope: solo.catalog.scope,
+          })
+        ).lock,
+      );
+      deny = false;
+      env.KITPASS_CONFIG_DIR = root;
+      assert.match((await host({ action: "vault.catalog" })).error, /Register/);
+      await cli(["chrome", id]);
+    }
     const stamp = managed
       ? (await host({ action: "vault.open" })).stamp
       : undefined;
     if (managed) {
+      assert.match(
+        (await host({ action: "vault.catalog" })).error,
+        /--secrets/,
+      );
+      await cli(["chrome", id, "--secrets"]);
+      const { catalog } = await host({ action: "vault.catalog" });
+      assert(catalog.entries.some((e) => e.key === "APPROVAL"));
+      const request = {
+        action: "vault.secret",
+        cardId: "tools",
+        secretKey: "DIRECT",
+        access: "Copy",
+      };
+      assert((await host(request)).lock);
+      request.scope = catalog.scope;
+      assert.equal((await host(request)).copy, "synthetic-login-value");
+      const timedRequest = { ...request, secretKey: "APPROVAL", access: "Ask" };
+      toolsCard.grants.push(
+        makeGrant(["secrets.read.APPROVAL"], { endsAt: Date.now() + 60000 }),
+      );
+      approved = true;
+      assert.equal((await host(timedRequest)).copy, "synthetic-login-value");
+      assert(!approved);
+      toolsCard.grants.pop();
+      assert((await host({ ...timedRequest, access: "Copy" })).lock);
+      state.zone = "new.example.invalid";
+      assert((await host(request)).lock);
+      state.zone = "vault.example.invalid";
+      state.viewer.memberId = "friend";
+      assert((await host(request)).lock);
+      state.viewer.memberId = "member";
+      assert((await host({ ...request, secretKey: "LOCKED" })).lock);
+      await cli(["chrome", id]);
       state.zone = "another.example.invalid";
       assert((await host({ action: "list", stamp })).lock);
       state.zone = "vault.example.invalid";
@@ -568,7 +803,7 @@ try {
         const worker =
           ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent("serviceworker"));
         const extensionId = new URL(worker.url()).host;
-        await cli(["chrome", extensionId]);
+        await cli(["chrome", extensionId, ...(managed ? ["--secrets"] : [])]);
         registered = extensionId;
         const manifest = "com.kitshn.kitpass.json";
         const source = join(
@@ -634,6 +869,64 @@ try {
           );
           await wait("Use Kitshn passkey");
           await shot("managed-gate");
+          await full.evaluate(() =>
+            Object.defineProperty(navigator, "clipboard", {
+              configurable: true,
+              value: {
+                writeText: async (s) => {
+                  window.copiedRequest = s.includes("secrets.read.LOCKED");
+                  window.copiedValue = s === "synthetic-login-value";
+                },
+              },
+            }),
+          );
+          const catalogStart = calls.length;
+          await click("Kitshn secrets");
+          await wait("APPROVAL");
+          assert.deepEqual(
+            calls.slice(catalogStart).map((c) => c.op),
+            ["state.read", "deploy.context"],
+          );
+          await shot("catalog");
+          await full.setViewportSize({ width: 390, height: 580 });
+          await shot("catalog-small");
+          assert(
+            await full.evaluate(() => document.body.scrollWidth <= innerWidth),
+          );
+          await full.setViewportSize({ width: 1280, height: 800 });
+          const filter = full.getByRole("searchbox");
+          await filter.fill("LOCKED");
+          assert.equal(await full.locator(".secret-row").count(), 1);
+          await click("Copy request");
+          await wait("Request copied");
+          assert(await full.evaluate(() => window.copiedRequest));
+          assert(
+            !calls.slice(catalogStart).some((c) => c.op === "secrets.read"),
+          );
+          await filter.fill("APPROVAL");
+          await click("Request & copy");
+          await wait("Waiting for Kitshn approval");
+          await shot("catalog-ask");
+          approved = true;
+          await click("Request & copy");
+          await wait("Secret copied to clipboard");
+          assert(await full.evaluate(() => window.copiedValue));
+          assert(!approved);
+          assert.equal(
+            calls.slice(catalogStart).filter((c) => c.op === "secrets.read")
+              .length,
+            2,
+          );
+          assert(
+            !(await full.locator("body").innerText()).includes(
+              "synthetic-login-value",
+            ),
+          );
+          state.pauseMode = "pause";
+          await click("Refresh secrets");
+          await wait("Kitshn is paused");
+          assert.equal(await full.locator(".secret-row").count(), 0);
+          state.pauseMode = "off";
           await click("Use Kitshn passkey");
           await wait("Doc site");
           assert.equal(await full.locator("input[type=password]").count(), 0);

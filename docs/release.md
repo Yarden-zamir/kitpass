@@ -1,4 +1,4 @@
-# Kitpass 0.3 release checks
+# Kitpass 0.4 release checks
 
 **Use sample logins only.** Independent source reviews covered the site and managed designs. The managed review found gaps in desktop and Chrome lock behavior, large backups, restore retries and preview overrides. A second design review found additional problems with one-time approvals, access checks and partial writes. Local tests cover a single approved read, missing fingerprints, deployment changes, preview and capability restrictions, interrupted saves, oversized Chrome backups and restore cancellation. Live policy checks and an independent audit remain open.
 
@@ -8,12 +8,13 @@ Use the [verification commands](../README.md#verification) on a disposable profi
 
 | Boundary          | What the tests check                                                                                                                                        | What remains                                                                                   |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Cross-card secrets | Metadata discovery, direct reads, Ask retry, view-only drafts, passkey routes, Chrome opt-in and stale callers | Real approval delivery and cross-Member access changes |
 | Kitshn vaults     | Discovery, normal and passkey routes, per-key preview checks, session loss, real Chrome toolbar action, Wire updates, large backups and interrupted restore | Real passkey enrollment and independent server enforcement                                     |
 | Vault and backups | Wrong keys, edited ciphertext, malformed data, version conflicts, fresh keys on restore, old links rejected                                                 | External cryptography review and a restore drill on a second physical device                   |
 | Site identity     | Real Active Site router and SQLite, anonymous and view restrictions, Pause, CSRF, account switch before a save                                              | Live Access identity mapping and an atomic principal check on personal writes                  |
 | Chrome            | Actual MV3 popup and full tab in Chromium, form refusals, CSV confirmation, download and restore, competing lock and renewal                                | Signed extension updates, real profile and machine lock events                                 |
 | Kitshn cards      | Installed CLI and Chrome native messaging against simulated operations, timed Wires, expiry, Ask and passkey routes, partial writes                         | Enforcement by a private test deployment with separate Members                                 |
-| macOS             | GPUI window, private pasteboard, signed local package, bundled CLI and version checks                                                                       | Keychain prompts, sleep, user switch, shortcut conflicts, file picker and distribution signing |
+| macOS             | Hidden GPUI window and focus checks, private pasteboard, signed local package, bundled CLI and version checks                                                                       | Keychain prompts, sleep, user switch, shortcut conflicts, file picker and distribution signing |
 
 ## Local update checks
 

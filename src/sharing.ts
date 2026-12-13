@@ -69,17 +69,17 @@ type Ask = {
   approverName: string;
   expiresAt: number;
 };
-type MapState = {
+export type MapState = {
   zone: string | null;
   pauseMode: string;
-  rooms: { id: string; name: string }[];
+  rooms: { id: string; name: string; parentRoomId?: string | null }[];
   cards: Card[];
   members: Member[];
-  viewer: { memberId: string };
+  viewer: { memberId: string; name: string };
   myAsks: Ask[];
   asksToAnswer: Ask[];
 };
-const live = (g: { endsAt: number | null }) =>
+export const live = (g: { endsAt: number | null }) =>
   g.endsAt === null || g.endsAt > Date.now();
 const broad = (g: Effective) =>
   !g.ops || g.ops.some((o) => ["*", "secrets.*", "secrets.read.*"].includes(o));
@@ -93,22 +93,74 @@ export function grantsLogin(g: Effective) {
       ))
   );
 }
-export function vaults(strong?: boolean) {
+export function roomPath(map: MapState, id: string) {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const room = map.rooms.find((r) => r.id === id);
+    if (!room) break;
+    names.unshift(room.name === id ? "Untitled Room" : room.name);
+    id = room.parentRoomId ?? "";
+  }
+  return names.join(" / ") || "Kitshn";
+}
+export function cardName(card: Card) {
+  return card.name && card.name !== card.id ? card.name : "Untitled card";
+}
+export function vaults(strong = passkey) {
   const map = op("state.read", {}, strong) as MapState;
+  check(
+    map.pauseMode === "off",
+    "Kitshn is paused. Try again after access resumes.",
+  );
   return map.cards
-    .filter((card) =>
-      card.grants.some(
+    .flatMap((card) => {
+      const mine = card.grants.filter(
         (g) =>
           g.leafId === map.viewer.memberId &&
           grantsLogin(g) &&
-          (!broad(g) || privateStore(card)),
-      ),
-    )
-    .map((card) => ({
-      id: card.id,
-      name: card.name,
-      room: map.rooms.find((r) => r.id === card.roomId)?.name ?? card.roomId,
-    }));
+          (!g.needsPasskey || strong),
+      );
+      const owner = mine.some((g) => g.ops === null && !g.asks);
+      if (
+        owner
+          ? !privateStore(card, true)
+          : !mine.some(
+              (g) => g.ops !== null && (!broad(g) || privateStore(card, true)),
+            )
+      )
+        return [];
+      const name = cardName(card),
+        room = roomPath(map, card.roomId);
+      const audience = readers(card)
+        .map((g) => g.name)
+        .sort();
+      const choice = new Bun.CryptoHasher("sha256")
+        .update(
+          JSON.stringify([
+            process.env.KITSHN_SERVER,
+            map.zone,
+            map.viewer.memberId,
+            strong,
+            card.id,
+            room,
+            name,
+            owner,
+            audience,
+          ]),
+        )
+        .digest("hex");
+      return [{ id: card.id, name, room, choice, owner, audience }];
+    })
+    .sort(
+      (a, b) => a.room.localeCompare(b.room) || a.name.localeCompare(b.name),
+    );
+}
+export function selectedVault(choice: string, strong: boolean) {
+  const selected = vaults(strong).find((card) => card.choice === choice);
+  check(selected, "Vault access changed. Refresh the list and choose again.");
+  return selected.id;
 }
 export function context() {
   check(shares, "Set a dedicated Kitshn vault for shared logins first.");
@@ -153,7 +205,7 @@ function timed(endsAt: number | null) {
         new Date(endsAt).toISOString().slice(0, 16).replace("T", " ") +
         " UTC";
 }
-export function privateStore(card: Card) {
+export function privateStore(card: Card, dedicated = !!managed) {
   const config = card.capabilities.values_meta?.config;
   return (
     config?.allowInPreviews === false &&
@@ -161,7 +213,7 @@ export function privateStore(card: Card) {
       ([key, meta]) => key.startsWith("KITPASS_") && meta.allowInPreviews,
     ) &&
     !config.offlineCacheTtl &&
-    (!managed
+    (!dedicated
       ? !card.capabilities.workload
       : Object.keys(card.capabilities).every((key) => key === "values_meta")) &&
     !card.grants.some(
@@ -251,6 +303,10 @@ export function directory() {
       kind: verifier ?? kind,
       memberIds,
     }));
+  const sourceName = (source: string) =>
+    source.startsWith("room:")
+      ? roomPath(map, source.slice(5))
+      : cardName(card);
   const entries = keys
     .filter((k) => k.secret && keyPattern.test(k.key))
     .map(({ key }) => {
@@ -281,7 +337,7 @@ export function directory() {
             (g) =>
               g.name +
               " via " +
-              g.on +
+              sourceName(g.on) +
               " · " +
               timed(g.endsAt) +
               " · Manage in Kitshn",
@@ -306,13 +362,13 @@ export function directory() {
     }));
   return {
     live: !!managed,
-    name: card.name,
-    room: map.rooms.find((r) => r.id === card.roomId)?.name ?? card.roomId,
+    name: cardName(card),
+    room: roomPath(map, card.roomId),
     review: fingerprint({ card, map, wires }),
     pause: map.pauseMode,
     readers: readers(card).map((g) => ({
       name: g.name,
-      source: g.on,
+      source: sourceName(g.on),
       proof: g.needsPasskey,
       asks: g.asks,
       lifetime: timed(g.endsAt),
@@ -328,7 +384,10 @@ export function directory() {
       description: [
         timed(w.endsAt),
         w.needsPasskey ? "Passkey" : "",
-        w.asks ? "Approver " + w.asks : "",
+        w.asks
+          ? "Approver " +
+            (members.find((m) => m.id === w.asks)?.name ?? "in Kitshn")
+          : "",
       ]
         .filter(Boolean)
         .join(" · "),

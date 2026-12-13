@@ -28,6 +28,17 @@ impl Kitpass {
        .child(p.muted(if d["live"]==true {"This Wire grants access to this login and future edits. This Wire excludes notes. The timer ends only this Wire."}else{"Kitshn stores a copy without notes. The timer ends this Wire only. Copies and other grants can remain."}));
             let members = d["members"].as_array().unwrap();
             let query = self.read("Find a member", cx).to_lowercase();
+            let label = |m: &Value| {
+                let name = text(&m["name"]);
+                if members
+                    .iter()
+                    .any(|other| other["id"] != m["id"] && other["name"] == m["name"])
+                {
+                    format!("{name} ({})", text(&m["id"]))
+                } else {
+                    name
+                }
+            };
             let recipient = members.iter().find(|m| m["id"] == self.who);
             panel = panel.child(self.input("Find a member"));
             for (i, m) in members
@@ -42,15 +53,10 @@ impl Kitpass {
             {
                 let id = text(&m["id"]);
                 let mut line = row().child(
-                    p.muted(format!(
-                        "{} · {} · {}",
-                        text(&m["name"]),
-                        text(&m["kind"]),
-                        id
-                    ))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate(),
+                    p.muted(format!("{} · {}", label(m), text(&m["kind"])))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
                 );
                 for (action, verb, selected) in [
                     ("who", "Give access", id == self.who),
@@ -140,9 +146,8 @@ impl Kitpass {
             }
             if let Some(member) = recipient {
                 let summary = format!(
-                    "{} ({}) · read one login for {} · {} · {}",
-                    text(&member["name"]),
-                    self.who,
+                    "{} · read one login for {} · {} · {}",
+                    label(member),
                     self.duration,
                     if self.proof {
                         "Passkey required"
@@ -152,7 +157,14 @@ impl Kitpass {
                     if self.approver.is_empty() {
                         "No approver".to_owned()
                     } else {
-                        format!("Ask {}", self.approver)
+                        format!(
+                            "Ask {}",
+                            members
+                                .iter()
+                                .find(|m| m["id"] == self.approver)
+                                .map(label)
+                                .unwrap_or_default()
+                        )
                     }
                 );
                 panel = panel
@@ -303,11 +315,10 @@ impl Kitpass {
                 p.card()
                     .child(title("Kitshn Inbox"))
                     .child(p.muted(format!(
-                        "{} requests {} · Approver {} · {}",
+                        "{} requests {} · Approver {}",
                         text(&ask["callerName"]),
                         text(&ask["op"]),
-                        text(&ask["approverName"]),
-                        text(&ask["id"])
+                        text(&ask["approverName"])
                     )))
                     .child(
                         p.button(
