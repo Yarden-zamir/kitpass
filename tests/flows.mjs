@@ -18,6 +18,7 @@ assert(
   "Set KITSHN_SOURCE to a trusted Kitshn checkout.",
 );
 delete process.env.KITPASS_ACCESS_TOKEN;
+delete process.env.KITPASS_VAULT;
 delete process.env.KITPASS_CARD;
 delete process.env.KITPASS_PASSKEY;
 delete process.env.KITPASS_SHARES;
@@ -662,7 +663,7 @@ try {
   cli(["list"], [pass], true);
   cli(["list"], [pass + "3"]);
   await click(fresh, "Security");
-  await click(fresh, "Switch to Kitshn");
+  await click(fresh, "Use a device key");
   await click(fresh, "Replace keys");
   await wait(fresh, "Keep your recovery key");
   const recovery = await fresh.locator("code").innerText();

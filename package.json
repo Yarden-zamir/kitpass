@@ -1,6 +1,6 @@
 {
   "name": "kitpass",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -12,6 +12,7 @@
     "e2e": "node tests/flows.mjs",
     "test:site": "node tests/site.mjs",
     "test:bundle": "node tests/bundle.mjs",
+    "test:managed": "KITPASS_MANAGED=1 node tests/card.mjs",
     "test:card": "node tests/card.mjs",
     "check": "tsc --noEmit",
     "build:desktop": "cargo build --locked --release --manifest-path desktop/Cargo.toml && cp desktop/target/release/kitpass-desktop dist/ && node scripts/bundle.mjs",

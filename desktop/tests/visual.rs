@@ -1,13 +1,19 @@
 include!("../src/view.rs");
 
 fn main() {
-    let target = std::env::var("KITPASS_URL").expect("Start the disposable fixture first");
+    let target = std::env::var("KITPASS_URL")
+        .or_else(|_| std::env::var("KITSHN_SERVER"))
+        .expect("Start the disposable fixture first");
     assert!(target.starts_with("http://127.0.0.1:"));
     run(|w, cx| {
         let sharing = std::env::var_os("KITPASS_TEST_SHARE").is_some();
         let device = std::env::var_os("KITPASS_TEST_DEVICE").is_some();
         cx.spawn_in(w, async move |this, cx| {
-            let mut step = 0;
+            let mut step = if std::env::var_os("KITPASS_TEST_MANAGED").is_some() {
+                -2
+            } else {
+                0
+            };
             let mut appearance_step = 0;
             for _ in 0..120 {
                 cx.background_executor()
@@ -31,12 +37,30 @@ fn main() {
                                     .unwrap();
                             }
                             match step {
+                                -2 => {
+                                    assert!(v.screen == Connect);
+                                    v.proof = true;
+                                    v.perform("vaults", w, cx)
+                                }
+                                -1 => {
+                                    assert_eq!(v.vaults.len(), 1);
+                                    let id = text(&v.vaults[0]["id"]);
+                                    v.field("Vault card ID", id, false, w, cx);
+                                    v.perform("connect", w, cx)
+                                }
                                 0 => {
-                                    assert!(v.screen == Device);
+                                    assert!(v.screen == Device || v.screen == Kitshn);
                                     v.perform("unlock", w, cx)
                                 }
                                 1 => {
                                     assert!(v.screen == Logins);
+                                    if v.session["managed"] == true {
+                                        assert!(
+                                            v.session["key"].is_null()
+                                                && v.session["code"].is_null()
+                                                && v.session["items"][0]["password"].is_null()
+                                        );
+                                    }
                                     v.selected = text(&v.session["items"][0]["id"]);
                                     v.perform("recipients", w, cx)
                                 }

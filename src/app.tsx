@@ -1,3 +1,4 @@
+import { native, nativeVault, type ManagedView } from "./browser";
 import {
   active as checkActive,
   lock,
@@ -44,6 +45,8 @@ import {
   preview,
   search,
   type Login,
+  type LoginSummary,
+  type PlanSummary,
   type Plan,
 } from "./model";
 import {
@@ -53,6 +56,7 @@ import {
   unlock,
   backup,
   type Vault,
+  managedBackupLimit,
   type Envelope,
 } from "./vault";
 import {
@@ -317,6 +321,56 @@ function GateForm({
 }
 
 function App() {
+  const [managed, setManaged] = useState<ManagedView>();
+  const [connection, setConnection] = useState<{
+    vault: string;
+    passkey: boolean;
+  }>();
+  const csv = useRef("");
+  async function openManaged(expected?: string) {
+    const result = await native<ManagedView>("open").catch(async (error) => {
+      if (expected) await lock();
+      throw error;
+    });
+    if (expected && result.scope !== expected) return lock();
+    activity.current = Date.now();
+    await remember(result.scope, "native");
+    setManaged(result);
+    change(result.owner ? "vault" : "shared");
+  }
+  async function changeManaged(action: string, params: object = {}, id = "") {
+    const next = await native<ManagedView>(action, {
+      stamp: managed!.stamp,
+      ...params,
+    });
+    check(
+      next.scope === managed!.scope,
+      "Kitshn access changed. Unlock again.",
+    );
+    setManaged(next);
+    change("vault");
+    S(next.selected ?? id);
+    N("Vault updated");
+  }
+  async function detail(item: LoginSummary) {
+    if (managed) {
+      const { item: fresh } = await native<{ item: Login }>("detail", {
+        stamp: managed.stamp,
+        key: item.id,
+      });
+      check(
+        fresh.id === item.id &&
+          fresh.origin === item.origin &&
+          fresh.username === item.username,
+        "Login changed. Refresh the vault.",
+      );
+      return login(fresh);
+    }
+    await currentAccess();
+    const entry = vault?.items.find((e) => e.id === item.id);
+    check(entry, "Refresh this login.");
+    return entry;
+  }
   const [record, R] = useState<RecordVersion>(),
     [vault, V] = useState<Vault>(),
     [gate, G] = useState<Gate>("unlock"),
@@ -330,7 +384,7 @@ function App() {
     [selected, S] = useState(""),
     [draft, D] = useState<Login>();
   const [page, T] = useState<Target>(),
-    [plan, I] = useState<Plan>(),
+    [plan, I] = useState<Plan | (PlanSummary & { native: true })>(),
     [replace, U] = useState(false),
     [remove, A] = useState(false);
   const [length, L] = useState(24),
@@ -339,7 +393,7 @@ function App() {
   const activity = useRef(Date.now()),
     fileChoice = useRef(0),
     filter = useRef<HTMLInputElement>(null);
-  const items = vault?.items ?? [];
+  const items = managed?.items ?? vault?.items ?? [];
   const list = search(items, query)
     .filter((e) => mode !== "favorites" || e.favorite)
     .sort(
@@ -350,6 +404,7 @@ function App() {
   const saved = items.find((e) => e.id === draft?.id);
   function change(next: Mode) {
     fileChoice.current++;
+    csv.current = "";
     M(next);
     G("unlock");
     D(undefined);
@@ -377,6 +432,12 @@ function App() {
     }
   }
   async function currentAccess() {
+    if (managed) {
+      const fresh = await native<ManagedView>("open").catch(() => null);
+      if (fresh?.stamp !== managed.stamp)
+        throw new StaleVault("Kitshn access changed. Unlock again.");
+      return;
+    }
     try {
       const fresh = await sync();
       check(
@@ -405,6 +466,12 @@ function App() {
   useEffect(() => {
     void task(async () => {
       T(await target());
+      if (nativeVault) {
+        setConnection(await native("status"));
+        const scope = await resume("native");
+        if (scope) await openManaged(scope);
+        return;
+      }
       const record = await sync();
       const key = await resume(record.principal!);
       R(record);
@@ -426,7 +493,7 @@ function App() {
     });
   }, []);
   useEffect(() => {
-    if (!vault && !pending) return;
+    if (!vault && !pending && !managed) return;
     const expire = () => {
       if (Date.now() - activity.current >= timeout) {
         lock();
@@ -436,10 +503,12 @@ function App() {
     function active(event: Event) {
       if (expire() || !event.isTrusted) return;
       activity.current = Date.now();
+      if (managed) void remember(managed.scope, "native", true).catch(() => {});
       if (extension && vault)
         void remember(vault.key, record!.principal!, true).catch(() => {});
       if (event instanceof KeyboardEvent) {
-        if (event.key === "Escape" && !busy) change("vault");
+        if (event.key === "Escape" && !busy)
+          change(managed && !managed.owner ? "shared" : "vault");
         if ((event.metaKey || event.ctrlKey) && event.key === "k") {
           event.preventDefault();
           filter.current?.focus();
@@ -456,7 +525,7 @@ function App() {
       window.removeEventListener("pointerdown", active);
       document.removeEventListener("visibilitychange", expire);
     };
-  }, [vault, busy, pending]);
+  }, [vault, busy, pending, managed]);
 
   function prepare({ vault, code }: { vault: Vault; code: string }) {
     activity.current = Date.now();
@@ -569,10 +638,9 @@ function App() {
       });
     });
   }
-  function fill(entry: Login) {
+  function fill(entry: LoginSummary) {
     void task(async () => {
-      await currentAccess();
-      await access(page!, entry);
+      await access(page!, await detail(entry));
       N("Filled. Review the form before you submit.");
     });
   }
@@ -584,7 +652,21 @@ function App() {
       void task(async () => {
         check(file.size <= fileLimit, "Choose a CSV file under 8 MiB.");
         const data = await file.text();
-        if (choice === fileChoice.current) I(preview(data, items));
+        const view = managed
+          ? (
+              await native<{ plan: PlanSummary & { native: true } }>(
+                "preview",
+                {
+                  data,
+                  stamp: managed.stamp,
+                },
+              )
+            ).plan
+          : preview(data, vault!.items);
+        if (choice === fileChoice.current) {
+          if (managed) csv.current = data;
+          I(view);
+        }
       });
   }
   const expand = popup && (
@@ -614,7 +696,61 @@ function App() {
       )}
     </>
   );
-  if (!vault || code)
+  if (nativeVault && !managed)
+    return (
+      <main className="gate">
+        <section>
+          <div className="row mast">
+            {brand}
+            <Appearance />
+            {expand}
+          </div>
+          <fieldset disabled={busy}>
+            <h1>{connection ? "Welcome back" : "Connect to Kitshn"}</h1>
+            {connection ? (
+              <>
+                <p>
+                  {connection.vault} ·{" "}
+                  {connection.passkey
+                    ? "Use your Kitshn passkey session."
+                    : "Use your signed-in Kitshn account."}
+                </p>
+                <Button
+                  className="primary"
+                  disabled={busy}
+                  tip="Check your Kitshn access."
+                  onClick={() => void task(() => openManaged())}
+                >
+                  <Unlock />
+                  {connection.passkey
+                    ? "Use Kitshn passkey"
+                    : "Continue with Kitshn"}
+                </Button>
+              </>
+            ) : busy ? (
+              <p>Checking Kitpass…</p>
+            ) : (
+              <>
+                <p>
+                  Connect your private vault in Kitpass. Then link this
+                  extension from the terminal.
+                </p>
+                <code>kitpass chrome {chrome.runtime.id}</code>
+                <Button
+                  className="primary"
+                  tip="Check the native connection."
+                  onClick={() => location.reload()}
+                >
+                  Try again
+                </Button>
+              </>
+            )}
+            {feedback}
+          </fieldset>
+        </section>
+      </main>
+    );
+  if ((!vault && !managed) || code)
     return (
       <main className="gate">
         <section>
@@ -718,7 +854,11 @@ function App() {
       ["shared", "Shared", Users],
     ] as const
   )
-    .filter(([key]) => extension || key !== "shared")
+    .filter(([key]) =>
+      managed && !managed.owner
+        ? key === "shared"
+        : extension || key !== "shared",
+    )
     .map(([key, name, Icon]) => (
       <Button
         tip={"Open " + name.toLowerCase() + "."}
@@ -733,7 +873,7 @@ function App() {
         <span>{name}</span>
       </Button>
     ));
-  function actions(item: Login) {
+  function actions(item: LoginSummary) {
     return (
       <div className="actions">
         {item.origin === page?.origin && (
@@ -749,7 +889,14 @@ function App() {
         <Button
           tip="Copy the password."
           aria-label="Copy password"
-          onClick={() => copied(item.password)}
+          onClick={() =>
+            void task(async () => {
+              const fresh = await detail(item);
+              checkActive();
+              await copy(fresh.password);
+              N("Copied to clipboard");
+            })
+          }
         >
           <Copy />
           {!popup && "Copy password"}
@@ -758,8 +905,7 @@ function App() {
           tip="Edit this login."
           onClick={() =>
             void task(async () => {
-              await currentAccess();
-              edit(item);
+              edit(await detail(item));
             })
           }
         >
@@ -804,8 +950,13 @@ function App() {
                 e.preventDefault();
                 void task(async () => {
                   const next = login(draft);
+                  if (managed)
+                    return changeManaged("save", {
+                      key: saved?.id,
+                      entry: next,
+                    });
                   await commit(
-                    [...items.filter((e) => e !== saved), next],
+                    [...vault!.items.filter((e) => e !== saved), next],
                     next.id,
                   );
                 });
@@ -899,7 +1050,9 @@ function App() {
                     onClick={() =>
                       remove
                         ? void task(() =>
-                            commit(items.filter((e) => e !== saved)),
+                            managed
+                              ? changeManaged("delete", { key: saved.id })
+                              : commit(vault!.items.filter((e) => e !== saved)),
                           )
                         : A(true)
                     }
@@ -911,10 +1064,64 @@ function App() {
               </div>
             </form>
           ) : mode === "shared" ? (
-            <SharedView page={page} />
+            <SharedView page={page} stamp={managed?.stamp} />
           ) : mode === "security" ? (
             <section className="tool">
-              {gate === "rotate" || gate === "rekey" ? (
+              {managed ? (
+                <>
+                  <h1>Security</h1>
+                  <p>
+                    {managed.name} ·{" "}
+                    {managed.passkey ? "Passkey session" : "Kitshn session"} ·
+                    Locks after five minutes
+                  </p>
+                  <p>Vault access · {managed.readers.join(", ")}</p>
+                  <p>
+                    Kitshn protects backup keys. Restore to this vault while it
+                    is empty. You need access to the original vault card.
+                  </p>
+                  <Button
+                    tip="Save a backup with its key in Kitshn."
+                    onClick={() =>
+                      void task(async () => {
+                        const { box } = await native<{ box: Envelope }>(
+                          "backup",
+                          { stamp: managed.stamp },
+                        );
+                        checkActive();
+                        download(box);
+                      })
+                    }
+                  >
+                    <Download />
+                    Encrypted backup
+                  </Button>
+                  {(!items.length || managed.restoring) && (
+                    <label>
+                      {managed.restoring
+                        ? "Resume with the same backup"
+                        : "Restore backup"}
+                      <input
+                        type="file"
+                        accept=".kitpass"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file)
+                            void task(async () => {
+                              check(
+                                file.size <= managedBackupLimit,
+                                "Choose a Kitpass backup.",
+                              );
+                              await changeManaged("restore", {
+                                data: await file.text(),
+                              });
+                            });
+                        }}
+                      />
+                    </label>
+                  )}
+                </>
+              ) : gate === "rotate" || gate === "rekey" ? (
                 <GateForm mode={gate} change={G} submit={authorize} />
               ) : (
                 <>
@@ -928,7 +1135,7 @@ function App() {
                       void task(async () => {
                         await currentAccess();
                         checkActive();
-                        download(vault.box);
+                        download(vault!.box);
                       })
                     }
                   >
@@ -944,11 +1151,11 @@ function App() {
                     onClick={() => G("rekey")}
                   >
                     <ShieldCheck />
-                    {vault.box.format === 2
+                    {vault!.box.format === 2
                       ? "Replace vault keys"
-                      : "Switch to Kitshn"}
+                      : "Use a device key"}
                   </Button>
-                  {vault.box.format === 1 && (
+                  {vault!.box.format === 1 && (
                     <Button
                       tip="Choose a new password and recovery key."
                       onClick={() => G("rotate")}
@@ -991,7 +1198,7 @@ function App() {
                     {[...plan.additions, ...plan.updates].map((item) => (
                       <div className="row" key={item.id}>
                         <b>
-                          {plan.updates.includes(item)
+                          {plan.updates.some((e) => e.id === item.id)
                             ? replace
                               ? "Update"
                               : "Skip"
@@ -1017,7 +1224,14 @@ function App() {
                       !(replace && plan.updates.length)
                     }
                     onClick={() =>
-                      void task(() => commit(merge(items, plan, replace)))
+                      void task(() =>
+                        "native" in plan
+                          ? changeManaged("import", {
+                              data: csv.current,
+                              replace,
+                            })
+                          : commit(merge(vault!.items, plan, replace)),
+                      )
                     }
                   >
                     Confirm import
@@ -1199,14 +1413,20 @@ function App() {
                         className="icon"
                         onClick={() =>
                           void task(() =>
-                            commit(
-                              items.map((e) =>
-                                e === current
-                                  ? { ...e, favorite: !e.favorite }
-                                  : e,
-                              ),
-                              current.id,
-                            ),
+                            managed
+                              ? changeManaged(
+                                  "favorite",
+                                  { key: current.id },
+                                  current.id,
+                                )
+                              : commit(
+                                  vault!.items.map((e) =>
+                                    e === current
+                                      ? { ...e, favorite: !e.favorite }
+                                      : e,
+                                  ),
+                                  current.id,
+                                ),
                           )
                         }
                       >

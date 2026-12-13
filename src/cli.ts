@@ -1,3 +1,13 @@
+import { managed, daemon } from "./native";
+import {
+  snapshot,
+  commitManaged,
+  imported,
+  loginId,
+  exportManaged,
+  restoreManaged,
+  current as checkCurrent,
+} from "./managed";
 import { update } from "./kitshn";
 import { version } from "../package.json";
 import { createInterface } from "node:readline";
@@ -18,6 +28,7 @@ import {
 } from "./model";
 import {
   create,
+  managedBackupLimit,
   createDevice,
   unlock,
   save,
@@ -33,14 +44,18 @@ import {
   revoke,
   removeShared,
   requestStatus,
+  vaults,
   keyAction,
 } from "./sharing";
 import { connection, configure, trust, openDevice } from "./native";
 
 const help = `Kitpass · encrypted logins for Kitshn
 
-  kitpass chrome EXTENSION_ID  Link the installed Chrome extension to shared logins
-  kitpass connect CARD [SHARES] [--passkey]  Save Kitshn card IDs on this device
+  kitpass chrome EXTENSION_ID  Connect the trusted Kitpass extension to this vault
+  kitpass vaults [--passkey]   Find private Kitshn vaults and shared logins
+  kitpass connect VAULT_ID [--passkey]  Use a private Kitshn vault
+  kitpass connect-site CARD [SHARES] [--passkey]  Use independent encryption
+  kitpass restore FILE          Restore a Kitshn backup to its empty vault
   kitpass request ID            Show an Ask and its Kitshn review page
   kitpass test KEY              Start the key’s configured test Action
   kitpass rotate KEY            Start the key’s configured rotation Action
@@ -49,7 +64,7 @@ const help = `Kitpass · encrypted logins for Kitshn
   kitpass shared KEY            Pipe one shared password after a fresh Kitshn read
   kitpass revoke WIRE           Withdraw one direct login Wire
   kitpass unshare KEY           Delete a shared copy after revocation
-  kitpass init KEYFILE          Create a Kitshn vault and save the recovery key
+  kitpass init KEYFILE          Independent mode only. Create a device vault
   kitpass link                  Trust this device with a recovery key
   kitpass rekey KEYFILE         Rotate keys and trust only this device
   kitpass init-password KEYFILE Create a password vault instead
@@ -67,7 +82,8 @@ const help = `Kitpass · encrypted logins for Kitshn
   kitpass passwd KEYFILE        Change password and recovery key
   kitpass recover KEYFILE       Reset with the old recovery key
 
-Set KITPASS_CARD to a private Kitshn card ID or KITPASS_URL to a site. The default is http://127.0.0.1:18787.
+Kitshn vaults need no init, password or recovery file. Use KITPASS_VAULT to override the saved vault.
+Key files, link, passwd, recover and rekey apply only to independently encrypted site vaults.
 All prompts hide input. Keep key files offline. Use new paths for output.`;
 
 const [cmd, arg, ...extra] = process.argv.slice(2);
@@ -102,9 +118,10 @@ function output(secret: string) {
   process.stdout.write(secret);
 }
 async function file() {
+  const limit = managed && cmd === "restore" ? managedBackupLimit : fileLimit;
   check(
-    arg && (await stat(arg)).size <= fileLimit,
-    "Choose a file under 8 MiB.",
+    arg && (await stat(arg)).size <= limit,
+    "Choose a file up to " + limit / 1024 / 1024 + " MiB.",
   );
   return readFile(arg, "utf8");
 }
@@ -119,29 +136,34 @@ async function protect(data: string, path = arg) {
 const clean = (s: string) => s.replace(/[\p{Cc}\p{Cf}]/gu, "");
 async function main() {
   if (cmd === "--version") return console.log(version);
-  if (cmd?.startsWith("chrome-extension://")) return chromeHost(cmd);
+  if (cmd?.startsWith("chrome-extension://")) return await chromeHost(cmd);
   if (cmd === "chrome" && arg && !extra.length) {
     install(arg);
-    return console.log("Linked Chrome to shared logins.");
+    return console.log("Linked the Kitpass extension.");
   }
   if (cmd === "--desktop") {
     try {
-      process.stdout.write(JSON.stringify(await desktop(connection())));
+      process.stdout.write(JSON.stringify(await desktop()));
     } catch (error) {
       process.stdout.write(JSON.stringify({ error: message(error) }));
     }
     return;
   }
   if (!cmd || ["help", "-h", "--help"].includes(cmd)) return console.log(help);
-  if (cmd === "connect") {
+  if (cmd === "vaults" && !extra.length && (!arg || arg === "--passkey")) {
+    for (const card of vaults(arg ? true : undefined))
+      console.log(clean([card.id, card.room, card.name].join("  ")));
+    return;
+  }
+  if (cmd === "connect" || cmd === "connect-site") {
     const args = process.argv.slice(3);
     const strong = args.at(-1) === "--passkey";
     if (strong) args.pop();
     check(
-      args.length === 1 || args.length === 2,
-      "Use kitpass connect CARD [SHARES] [--passkey].",
+      args.length === 1 || (cmd === "connect-site" && args.length === 2),
+      "Use kitpass connect VAULT_ID [--passkey].",
     );
-    configure(args[0], args[1], strong);
+    configure(args[0], args[1], strong, cmd === "connect-site");
     return console.log("Saved the Kitshn connection. Restart the app.");
   }
   if (cmd === "request" && arg && !extra.length)
@@ -196,7 +218,9 @@ async function main() {
     "recover",
   ];
   check(
-    (cmd === "restore" ? extra.length === 1 && !!extra[0] : !extra.length) &&
+    (cmd === "restore" && !managed
+      ? extra.length === 1 && !!extra[0]
+      : !extra.length) &&
       (required.includes(cmd)
         ? !!arg
         : cmd === "generate" ||
@@ -204,6 +228,34 @@ async function main() {
     "Check arguments with kitpass help.",
   );
   if (cmd === "generate") return output(generate(arg ? Number(arg) : 24));
+  if (managed) {
+    check(
+      !["link", "init", "init-password", "rekey", "recover", "passwd"].includes(
+        cmd,
+      ),
+      "Kitshn controls this vault. Use kitpass list to open it.",
+    );
+    const state = snapshot();
+    if (cmd === "backup")
+      return protect(JSON.stringify(await exportManaged(state)));
+    if (cmd === "restore") {
+      await restoreManaged(state, await file());
+      return console.log("Restored.");
+    }
+    check(state.owner, "Use kitpass shares to see logins shared with you.");
+    return manage(
+      state.items,
+      async (next) => {
+        commitManaged(state, cmd === "import" ? imported(state, next) : next);
+        console.log("Saved.");
+      },
+      state.stamp,
+    );
+  }
+  check(
+    daemon || process.env.KITPASS_URL,
+    "Run kitpass connect VAULT_ID first.",
+  );
   const sync = connection();
   const previous = await sync();
   const { box } = previous;
@@ -254,7 +306,7 @@ async function main() {
   if (cmd === "link") {
     check(
       box.format === 2,
-      "Use rekey to switch this password vault to Kitshn.",
+      "Use rekey to switch this password vault to a device key.",
     );
     await trust(await unlock(box, await prompt("Recovery key"), "recovery"));
     return console.log("Device linked.");
@@ -268,6 +320,13 @@ async function main() {
   const items = vault.items;
   const commit = async (next: Login[]) => put((await save(vault, next)).box);
   if (["passwd", "recover", "rekey"].includes(cmd)) return reset(items);
+  return manage(items, commit);
+}
+async function manage(
+  items: Login[],
+  commit: (next: Login[]) => Promise<void>,
+  stamp?: string,
+) {
   if (cmd === "list" || cmd === "search") {
     for (const e of search(
       items,
@@ -313,7 +372,9 @@ async function main() {
     for (const member of list.members)
       console.error(clean(member.name + " · " + member.id));
     console.error(
-      "Kitshn will hold a separate copy in " +
+      (managed
+        ? "This Wire covers this login and future edits in "
+        : "Kitshn will hold a separate copy in ") +
         clean(list.name) +
         ". Other readers of the store can access it.",
     );
@@ -336,6 +397,7 @@ async function main() {
       )) === "share",
       "Cancelled.",
     );
+    if (stamp) checkCurrent(stamp);
     return console.log(
       JSON.stringify(
         share(current!, {
@@ -375,7 +437,7 @@ async function main() {
     generate();
   const note = (await prompt("Note")) || current?.note || "";
   const entry = login({
-    id: current?.id ?? crypto.randomUUID(),
+    id: current?.id ?? (managed ? loginId() : crypto.randomUUID()),
     name,
     origin,
     username: username === "-" ? "" : username,

@@ -1,7 +1,54 @@
 import { active as checkActive } from "./session";
-import { site, secure, Problem, check, type Login } from "./model";
-import { request, store } from "./kitshn";
+import {
+  site,
+  secure,
+  Problem,
+  check,
+  type Login,
+  type LoginSummary,
+} from "./model";
+import { request, store, StaleVault } from "./kitshn";
 declare const KITPASS_STRONG: boolean;
+declare const KITPASS_NATIVE_VAULT: boolean;
+export const nativeVault = KITPASS_NATIVE_VAULT;
+export type ManagedView = {
+  scope: string;
+  stamp: string;
+  owner: boolean;
+  restoring: boolean;
+  name: string;
+  member: string;
+  readers: string[];
+  passkey: boolean;
+  items: LoginSummary[];
+  selected?: string;
+};
+export async function native<T>(
+  action: string,
+  fields: object = {},
+): Promise<T> {
+  checkActive();
+  let result;
+  try {
+    result = await chrome.runtime.sendNativeMessage("com.kitshn.kitpass", {
+      action: "vault." + action,
+      ...fields,
+    });
+  } catch {
+    if (action !== "status" && action !== "open")
+      throw new StaleVault("Kitpass disconnected.");
+    throw new Problem("Connect this extension with the Kitpass CLI first.");
+  }
+  checkActive();
+  if (result?.lock) throw new StaleVault(result.error);
+  check(result && !result.error, result?.error || "Check Kitshn access.");
+  if (action === "status" || action === "open")
+    check(
+      !KITPASS_STRONG || result.passkey,
+      "Use kitpass connect VAULT_ID --passkey.",
+    );
+  return result;
+}
 declare const KITPASS_CARD_MODE: boolean;
 declare const KITPASS_ORIGIN: string;
 export const extension = location.protocol === "chrome-extension:";
@@ -24,7 +71,8 @@ export async function target() {
   if (!tab?.url || !tab.id) return;
   try {
     const origin = site(tab.url);
-    if (secure(origin) && origin !== server) return { id: tab.id, origin };
+    if (secure(origin) && (nativeVault || origin !== server))
+      return { id: tab.id, origin };
   } catch {}
 }
 export type Target = NonNullable<Awaited<ReturnType<typeof target>>>;

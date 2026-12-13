@@ -39,6 +39,7 @@ for (const target of webOnly ? ["web"] : ["web", "extension"]) {
   const outdir = (process.env.KITPASS_OUTPUT ?? "dist") + "/" + target;
   await mkdir(outdir, { recursive: true });
   const extension = target === "extension";
+  const native = extension && !process.env.KITPASS_URL;
   const files = [
     "index.html",
     ...Object.values(icons),
@@ -77,6 +78,7 @@ for (const target of webOnly ? ["web"] : ["web", "extension"]) {
       "process.env.NODE_ENV": JSON.stringify("production"),
       KITPASS_ORIGIN: JSON.stringify(extension ? origin : ""),
       KITPASS_STRONG: JSON.stringify(process.env.KITPASS_PASSKEY === "1"),
+      KITPASS_NATIVE_VAULT: JSON.stringify(native),
       KITPASS_CARD_MODE: JSON.stringify(!!process.env.KITPASS_CARD),
     },
   });
@@ -112,9 +114,14 @@ for (const target of webOnly ? ["web"] : ["web", "extension"]) {
             "nativeMessaging",
             "clipboardWrite",
           ],
-          host_permissions: [
-            new URL(origin).protocol + "//" + new URL(origin).hostname + "/*",
-          ],
+          host_permissions: native
+            ? []
+            : [
+                new URL(origin).protocol +
+                  "//" +
+                  new URL(origin).hostname +
+                  "/*",
+              ],
           commands: {
             _execute_action: { suggested_key: { default: "Alt+Shift+K" } },
           },

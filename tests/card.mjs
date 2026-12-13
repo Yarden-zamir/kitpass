@@ -4,16 +4,28 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chromium } from "playwright";
-import { mkdtempSync, rmSync, mkdirSync, copyFileSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
+  copyFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const root = mkdtempSync(join(tmpdir(), "kitpass-card-"));
-const binary = join(root, "test-cli");
+const managed = process.env.KITPASS_MANAGED === "1";
+const binary = managed
+  ? join(process.cwd(), "dist/kitpass")
+  : join(root, "test-cli");
 let version = 0,
   value = null,
   now = Date.now(),
   deny = false,
   ask = false,
+  stopPrivate = false,
+  previewOverride = false,
   stopWire = false;
 const calls = [],
   secrets = new Map();
@@ -54,6 +66,7 @@ const state = {
   asksToAnswer: [],
 };
 const api = createServer(async (req, res) => {
+  if (req.method !== "POST") return res.writeHead(404).end();
   const chunks = [];
   for await (const c of req) chunks.push(c);
   const body = JSON.parse(Buffer.concat(chunks));
@@ -111,20 +124,38 @@ const api = createServer(async (req, res) => {
     return ok({ version, value, updatedBy: null, updatedAt: null });
   }
   assert.equal(body.cardId, "shared");
+  if (op === "secrets.inject") {
+    assert(
+      managed && body.keys.length > 0 && body.keys.every((k) => secrets.has(k)),
+    );
+    return ok({
+      values: Object.fromEntries(body.keys.map((k) => [k, secrets.get(k)])),
+      secretKeys: body.keys,
+      offlineCacheTtlMs: null,
+    });
+  }
   if (op === "secrets.list" && state.viewer.memberId === "friend")
     return refuse();
   if (op === "secrets.read" && state.viewer.memberId === "friend")
     return send({ ok: false, askId: "test-ask" });
   if (op === "secrets.list")
     return ok({
-      keys: Array.from(secrets.keys(), (key) => ({ key, secret: true })),
+      keys: Array.from(secrets.keys(), (key) => ({
+        key,
+        secret: true,
+        allowInPreviews: false,
+        previewOverride,
+      })),
     });
   if (op === "secrets.set") {
     assert.equal(body.preview, false);
+    if (stopPrivate && body.key.startsWith("KITPASS_PRIVATE_")) return refuse();
     secrets.set(body.key, body.value);
     return ok({});
   }
   if (op === "secrets.read") {
+    if (managed && state.viewer.memberId === "member")
+      return ok({ value: secrets.get(body.key) });
     if (
       !store.wires.some(
         (w) => w.ops.includes("secrets.read." + body.key) && now < w.endsAt,
@@ -174,20 +205,43 @@ async function command(cmd, args, vars, input = [], fail = false) {
 }
 const cli = (args, input, fail) => command(binary, args, env, input, fail);
 try {
-  await command(
-    "bun",
-    [
-      "build",
-      "--compile",
-      "--no-compile-autoload-dotenv",
-      "--no-compile-autoload-bunfig",
-      "tests/device-cli.ts",
-      "--outfile",
-      binary,
-    ],
-    process.env,
-  );
-  await cli(["init", join(root, "key")]);
+  if (managed) {
+    delete env.KITPASS_URL;
+    delete env.KITPASS_CARD;
+    delete env.KITPASS_SHARES;
+    assert.equal(await cli(["vaults"]), "shared  Personal  Shared logins");
+    await cli(["connect", "shared"]);
+    assert.equal(await cli(["list"]), "");
+    assert(
+      calls.length && calls.every((c) => !c.path.startsWith("/op/passkey/")),
+    );
+    calls.length = 0;
+    await cli(["connect", "shared", "--passkey"]);
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(root, "connection.json"), "utf8")),
+      { vault: "shared", passkey: true },
+    );
+    assert.equal(await cli(["list"]), "");
+    assert(calls.every((c) => c.path.startsWith("/op/passkey/")));
+    store.publicView = true;
+    await cli(["list"], [], true);
+    store.publicView = false;
+  } else {
+    await command(
+      "bun",
+      [
+        "build",
+        "--compile",
+        "--no-compile-autoload-dotenv",
+        "--no-compile-autoload-bunfig",
+        "tests/device-cli.ts",
+        "--outfile",
+        binary,
+      ],
+      process.env,
+    );
+    await cli(["init", join(root, "key")]);
+  }
   const id = (
     await cli(
       ["add"],
@@ -202,7 +256,41 @@ try {
   )
     .split("\n")
     .at(-1);
-  assert.equal(value.format, 2);
+  if (managed) {
+    assert.equal(value, null);
+    assert(secrets.has(id));
+    assert.equal(secrets.size, 2);
+    assert.equal(await cli(["get", id]), "synthetic-login-value");
+    previewOverride = true;
+    assert.match(await cli(["list"], [], true), /preview/);
+    previewOverride = false;
+    store.capabilities.values_meta.config.keys = {
+      [id]: { allowInPreviews: true },
+    };
+    assert.match(await cli(["list"], [], true), /previews/);
+    delete store.capabilities.values_meta.config.keys;
+    const desktop = async (input) =>
+      JSON.parse(await cli(["--desktop"], [JSON.stringify(input)]));
+    const session = await desktop({
+      action: "unlock",
+      route: "Kitshn vault · shared",
+    });
+    assert(session.managed && !session.code && !session.key);
+    deny = true;
+    for (const action of ["detail", "shared", "share"])
+      assert.equal(
+        (
+          await desktop({
+            action,
+            id,
+            route: "Kitshn vault · shared",
+            stamp: session.stamp,
+          })
+        ).lock,
+        true,
+      );
+    deny = false;
+  } else assert.equal(value.format, 2);
   assert(!JSON.stringify(value).includes("sample"));
   if (process.env.KITPASS_NATIVE)
     await command(
@@ -220,6 +308,12 @@ try {
         ...env,
         KITPASS_TEST_CLI: binary,
         KITPASS_TEST_SHARE: "1",
+        ...(managed
+          ? {
+              KITPASS_TEST_MANAGED: "1",
+              KITPASS_CONFIG_DIR: join(root, "desktop"),
+            }
+          : {}),
         KITPASS_SHOTS: process.env.KITPASS_SHOTS,
         CARGO_HOME: process.env.HOME + "/.cargo",
         RUSTUP_HOME: process.env.HOME + "/.rustup",
@@ -228,7 +322,7 @@ try {
     );
   state.pauseMode = "pause";
   await cli(["share", id], ["friend", "15m", "approver", "yes", "share"], true);
-  assert.equal(secrets.size, process.env.KITPASS_NATIVE ? 1 : 0);
+  assert.equal(secrets.size, managed ? 2 : process.env.KITPASS_NATIVE ? 1 : 0);
   state.pauseMode = "off";
   const grant = ["friend", "15m", "approver", "yes", "share"];
   for (const who of ["everyone", "unknown"])
@@ -239,9 +333,23 @@ try {
     /already read/,
   );
   const result = JSON.parse(await cli(["share", id], grant));
+  if (managed) {
+    assert.equal(result.key, id);
+    assert.equal(secrets.size, 2);
+    await cli(["remove", id], ["delete"], true);
+    assert.match(
+      await cli(
+        ["edit", id],
+        ["https://new.example.invalid", "", "", "", ""],
+        true,
+      ),
+      /Revoke/,
+    );
+  }
   const wire = store.wires[0];
   state.viewer.memberId = "friend";
   store.grants.push({ ...wire, leafId: "friend", wireId: wire.id });
+  if (managed) assert.match(await cli(["list"], [], true), /kitpass shares/);
   const limited = JSON.parse(await cli(["shares"]));
   assert.deepEqual(
     limited.entries.map((e) => e.key),
@@ -289,6 +397,7 @@ try {
   assert(!(await cli(["shares"])).includes("synthetic-login-value"));
   if (["darwin", "linux"].includes(process.platform)) {
     const id = "a".repeat(32);
+    let registered = id;
     await cli(["chrome", id]);
     const host = async (input, extension = id) => {
       const frame = Buffer.from(JSON.stringify(input)),
@@ -301,7 +410,7 @@ try {
       proc.stdout.on("data", (data) => buffers.push(data));
       proc.stdin.end(Buffer.concat([size, frame]));
       const [status] = await once(proc, "close");
-      if (extension !== id) {
+      if (extension !== registered) {
         assert.equal(status, 1);
         assert.equal(buffers.length, 0);
         return;
@@ -322,6 +431,27 @@ try {
     );
     assert((await host({ action: "read", key: "SOMETHING_ELSE" })).error);
     await host({ action: "list" }, "b".repeat(32));
+    if (managed) {
+      await cli(["connect", "another", "--passkey"]);
+      assert.match((await host({ action: "vault.open" })).error, /Register/);
+      await cli(["connect", "shared", "--passkey"]);
+      state.viewer.memberId = "friend";
+      store.grants.push({ ...wire, leafId: "friend", wireId: wire.id });
+      const restricted = await host({ action: "vault.open" });
+      assert.equal(restricted.owner, false);
+      assert.deepEqual(restricted.items, []);
+      assert(
+        (
+          await host({
+            action: "vault.delete",
+            stamp: restricted.stamp,
+            key: id,
+          })
+        ).error,
+      );
+      store.grants.pop();
+      state.viewer.memberId = "member";
+    }
     if (process.env.KITPASS_CHROME) {
       const ext = join(process.cwd(), "dist", "extension");
       const profile = join(root, "chromium");
@@ -338,6 +468,7 @@ try {
           "--disable-extensions-except=" + ext,
           "--load-extension=" + ext,
           "--disable-background-networking",
+          "--enable-unsafe-extension-debugging",
         ],
       });
       try {
@@ -345,6 +476,7 @@ try {
           ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent("serviceworker"));
         const extensionId = new URL(worker.url()).host;
         await cli(["chrome", extensionId]);
+        registered = extensionId;
         const manifest = "com.kitshn.kitpass.json";
         const source = join(
           root,
@@ -387,25 +519,228 @@ try {
           result.key,
         );
         assert(ok);
+        if (managed) {
+          const full = await ctx.newPage();
+          full.setDefaultTimeout(15000);
+          const wait = (text) =>
+            full.getByText(text, { exact: false }).first().waitFor();
+          const click = (name) =>
+            full.getByRole("button", { name, exact: true }).first().click();
+          const shot = async (name) => {
+            if (process.env.KITPASS_SHOTS)
+              await full.screenshot({
+                path: join(process.env.KITPASS_SHOTS, name + ".png"),
+              });
+          };
+          await full.goto(
+            "chrome-extension://" + extensionId + "/index.html?full",
+          );
+          await wait("Use Kitshn passkey");
+          await shot("managed-gate");
+          await click("Use Kitshn passkey");
+          await wait("Doc site");
+          assert.equal(await full.locator("input[type=password]").count(), 0);
+          const nativeView = await host({ action: "vault.open" }, extensionId);
+          assert(
+            nativeView.owner &&
+              nativeView.items.length === 1 &&
+              !("password" in nativeView.items[0]),
+          );
+          assert(!JSON.stringify(nativeView).includes("synthetic-login-value"));
+          await shot("managed-logins");
+          await click("Security");
+          await wait("Kitshn protects backup keys");
+          await shot("managed-security");
+          const downloading = full.waitForEvent("download");
+          await click("Encrypted backup");
+          const backupFile = await (await downloading).path();
+          const encrypted = readFileSync(backupFile, "utf8");
+          assert(!encrypted.includes("synthetic-login-value"));
+          const backupKey =
+            "KITPASS_BACKUP_" + JSON.parse(encrypted).id.toUpperCase();
+          assert(secrets.has(backupKey));
+          secrets.delete(backupKey);
+          await click("Import");
+          const csv = join(root, "logins.csv");
+          writeFileSync(
+            csv,
+            [
+              "name,url,username,password,note",
+              "Test login," + url + ",person,fixture-value,",
+              "Duplicate," + url + ",person,ignored,",
+              "Bad,file:///bad,user,ignored,",
+            ].join("\n"),
+          );
+          await full.locator("input[type=file]").setInputFiles(csv);
+          await wait("1 new · 0 changed");
+          await click("Confirm import");
+          await wait("Test login");
+          const stale = await host(
+            {
+              action: "vault.detail",
+              key: result.key,
+              stamp: nativeView.stamp,
+            },
+            extensionId,
+          );
+          assert(stale.error && stale.lock && !stale.item);
+          const page = await ctx.newPage();
+          await page.route(url + "/login", (route) =>
+            route.fulfill({
+              contentType: "text/html",
+              body: '<form method="post"><input autocomplete="username"><input type="password"></form>',
+            }),
+          );
+          await page.goto(url + "/login");
+          await page.bringToFront();
+          const browserSession = await ctx.browser().newBrowserCDPSession();
+          const { targetInfos } = await browserSession.send(
+            "Target.getTargets",
+            { filter: [{ type: "tab" }, { exclude: true }] },
+          );
+          const targetInfo = targetInfos.find((t) => t.url === page.url());
+          assert(targetInfo);
+          await browserSession.send("Extensions.triggerAction", {
+            id: extensionId,
+            targetId: targetInfo.targetId,
+          });
+          await full.waitForFunction(() =>
+            chrome.extension
+              .getViews({ type: "popup" })[0]
+              ?.document.querySelector(".shell"),
+          );
+          await full.evaluate(() =>
+            [
+              ...chrome.extension
+                .getViews({ type: "popup" })[0]
+                .document.querySelectorAll("button"),
+            ]
+              .find((b) => b.textContent === "Fill")
+              .click(),
+          );
+          await page.waitForFunction(
+            () =>
+              document.querySelector("input[type=password]").value ===
+              "fixture-value",
+          );
+          await full.evaluate(() =>
+            chrome.extension.getViews({ type: "popup" })[0].close(),
+          );
+          await page.close();
+          await full.bringToFront();
+          await full.locator("input[type=search]").fill("Test login");
+          await click("Edit");
+          await wait("Edit login");
+          await full.locator("input[type=password]").fill("changed-value");
+          await click("Update login");
+          await wait("Vault updated");
+          const newId = (await cli(["search"], ["Test login"])).split(" ")[0];
+          assert((await cli(["get", newId])) === "changed-value");
+          await full.locator("input[type=search]").fill("Test login");
+          await click("Edit");
+          await click("Delete");
+          await click("Confirm delete");
+          await wait("Vault updated");
+          await click("Lock vault");
+          await wait("Use Kitshn passkey");
+          assert(
+            !(await worker.evaluate(
+              async () =>
+                !!(await chrome.storage.session.get("session")).session,
+            )),
+          );
+          await click("Use Kitshn passkey");
+          await wait("Doc site");
+          deny = true;
+          await click("Edit");
+          await wait("Use Kitshn passkey");
+          assert.equal(await full.getByText("private note").count(), 0);
+          assert(
+            !(await worker.evaluate(
+              async () =>
+                !!(await chrome.storage.session.get("session")).session,
+            )),
+          );
+          deny = false;
+          console.log(
+            "Chrome managed unlock, filtered metadata, import, popup fill, edit, deletion and lock passed",
+          );
+        }
         console.log("Chromium native messaging passed");
       } finally {
         await ctx.close();
       }
     }
   }
-  now = wire.endsAt;
-  await cli(["shared", result.key], [], true);
+  if (managed) {
+    await cli(["edit", id], ["", "", "", "updated-value", ""]);
+    assert((await cli(["shared", result.key])) === "updated-value");
+    await cli(["favorite", id]);
+    assert.match(await cli(["list"]), /★/);
+  } else {
+    now = wire.endsAt;
+    await cli(["shared", result.key], [], true);
+  }
   await cli(["revoke", "unrelated"], [], true);
   await cli(["revoke", result.wireId]);
   assert.equal(store.wires.length, 0);
-  await cli(["unshare", result.key], ["delete"]);
+  if (!managed) await cli(["unshare", result.key], ["delete"]);
+  else await cli(["unshare", result.key], ["delete"], true);
   stopWire = true;
   assert.match(await cli(["share", id], grant, true), /Share incomplete/);
   assert.equal(store.wires.length, 0);
   assert.match(await cli(["list"]), /Doc site/);
+  if (managed) {
+    assert.equal(secrets.size, 2);
+    const saved = join(root, "managed.kitpass");
+    await cli(["backup", saved]);
+    const data = readFileSync(saved, "utf8");
+    assert(!data.includes("updated-value") && !data.includes("private note"));
+    await cli(["restore", saved], [], true);
+    await cli(["remove", id], ["delete"]);
+    const key = [...secrets.keys()].find((k) =>
+      k.startsWith("KITPASS_BACKUP_"),
+    );
+    assert(key);
+    const original = secrets.get(key);
+    secrets.delete(key);
+    await cli(["restore", saved], [], true);
+    secrets.set(key, original);
+    stopPrivate = true;
+    assert.match(await cli(["restore", saved], [], true), /Save unconfirmed/);
+    assert(secrets.has("KITPASS_RESTORE"));
+    stopPrivate = false;
+    const partial = [...secrets.keys()].find((k) =>
+      /^KITPASS_[A-F0-9]{32}$/.test(k),
+    );
+    assert(partial && partial !== id);
+    const login = secrets.get(partial);
+    secrets.set(
+      partial,
+      JSON.stringify({ ...JSON.parse(login), name: "Changed during restore" }),
+    );
+    assert.match(await cli(["restore", saved], [], true), /vault changed/);
+    secrets.set(partial, login);
+    await cli(["restore", saved]);
+    assert(!secrets.has("KITPASS_RESTORE"));
+    assert.deepEqual(
+      JSON.parse(secrets.get("KITPASS_PRIVATE_" + partial.slice(8))),
+      { note: "private note", favorite: true },
+    );
+    const newId = (await cli(["search"], ["Doc site"])).split(" ")[0];
+    assert(newId !== id && (await cli(["get", newId])) === "updated-value");
+    assert(calls.every((c) => c.path.startsWith("/op/passkey/")));
+    assert(!calls.some((c) => c.op.startsWith("site.")));
+    console.log(
+      "Managed backup, fresh IDs, no site KV or recovery file, live Wire and passkey checks passed",
+    );
+  }
   env.KITPASS_PASSKEY = "1";
   await cli(["list"]);
-  assert.equal(calls.at(-1).path, "/op/passkey/site.kv_get");
+  assert.equal(
+    calls.at(-1).path,
+    managed ? "/op/passkey/secrets.inject" : "/op/passkey/site.kv_get",
+  );
   deny = true;
   await cli(["list"], [], true);
   deny = false;

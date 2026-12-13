@@ -13,24 +13,34 @@ export function configure(
   card: string,
   shares: string | undefined,
   passkey: boolean,
+  siteMode = false,
 ) {
   check(
-    idPattern.test(card) &&
-      (!shares || (idPattern.test(shares) && card !== shares)),
-    "Use separate card IDs for your site and shared logins.",
+    typeof card === "string" &&
+      idPattern.test(card) &&
+      (!shares || (siteMode && idPattern.test(shares) && card !== shares)),
+    "Enter a valid Kitshn vault card ID.",
   );
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(configFile, JSON.stringify({ card, shares, passkey }), {
-    mode: 0o600,
-  });
+  writeFileSync(
+    configFile,
+    JSON.stringify(
+      siteMode ? { card, shares, passkey } : { vault: card, passkey },
+    ),
+    {
+      mode: 0o600,
+    },
+  );
 }
 function config(): {
   invalid?: boolean;
+  vault?: string;
   card?: string;
   shares?: string;
   passkey?: boolean;
 } {
   if (
+    process.env.KITPASS_VAULT ||
     process.env.KITPASS_CARD ||
     process.env.KITPASS_URL ||
     !existsSync(configFile)
@@ -38,6 +48,12 @@ function config(): {
     return {};
   try {
     const raw = JSON.parse(readFileSync(configFile, "utf8"));
+    if (
+      typeof raw.vault === "string" &&
+      idPattern.test(raw.vault) &&
+      typeof raw.passkey === "boolean"
+    )
+      return { vault: raw.vault, passkey: raw.passkey };
     if (
       typeof raw.card === "string" &&
       idPattern.test(raw.card) &&
@@ -50,13 +66,27 @@ function config(): {
 }
 const settings = config();
 const cardId = process.env.KITPASS_CARD || settings.card;
-export const shares = process.env.KITPASS_SHARES || settings.shares;
+export const managed = process.env.KITPASS_VAULT || settings.vault;
+export const shares = managed || process.env.KITPASS_SHARES || settings.shares;
 export const daemon = !!cardId;
 const origin = endpoint(process.env.KITPASS_URL ?? "http://127.0.0.1:18787");
-const passkey = process.env.KITPASS_PASSKEY === "1" || settings.passkey;
-export const route = cardId ? "Kitshn card · " + cardId : new URL(origin).host;
+export const passkey =
+  process.env.KITPASS_PASSKEY === "1" || settings.passkey === true;
+export const route = managed
+  ? "Kitshn vault · " + managed
+  : cardId
+    ? "Kitshn card · " + cardId
+    : new URL(origin).host;
 
 function checkSettings() {
+  check(
+    !managed ||
+      (idPattern.test(managed) &&
+        !cardId &&
+        !process.env.KITPASS_SHARES &&
+        !process.env.KITPASS_URL),
+    "Choose one Kitshn vault connection.",
+  );
   check(
     process.env.KITPASS_PASSKEY === undefined ||
       ["0", "1"].includes(process.env.KITPASS_PASSKEY),
@@ -65,7 +95,7 @@ function checkSettings() {
   check(!settings.invalid, "Set up Kitshn with kitpass connect.");
 }
 // The joined CLI owns Kitshn credentials. Never echo its output or put input in argv.
-export function op(name: string, input: object) {
+export function op(name: string, input: object, strong = passkey) {
   checkSettings();
   const path = (process.env.PATH ?? "")
     .split(delimiter)
@@ -76,7 +106,7 @@ export function op(name: string, input: object) {
     join(homedir(), ".local/bin/kitshn");
   const proc = spawnSync(
     executable,
-    ["op", name, "--input", "-", ...(passkey ? ["--passkey"] : [])],
+    ["op", name, "--input", "-", ...(strong ? ["--passkey"] : [])],
     {
       input: JSON.stringify(input),
       encoding: "utf8",
@@ -94,7 +124,7 @@ export function op(name: string, input: object) {
   }
   if (proc.status !== 0)
     throw new Problem(
-      passkey || proc.stderr?.includes("login --passkey")
+      strong || proc.stderr?.includes("login --passkey")
         ? "Run kitshn login --passkey and check the card grant."
         : "Check kitshn login and the card grant. Reload before you retry.",
     );
@@ -102,6 +132,7 @@ export function op(name: string, input: object) {
 }
 export function connection() {
   checkSettings();
+  check(!managed, "Use the Kitshn vault directly.");
   if (!cardId) {
     check(!passkey, "Set KITPASS_CARD for Kitshn passkey operations.");
     return store((write) =>

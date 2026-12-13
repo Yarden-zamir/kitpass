@@ -80,6 +80,7 @@ enum Screen {
     Share,
     Shared,
     Connecting,
+    Kitshn,
     Setup,
     Device,
     Link,
@@ -103,6 +104,8 @@ struct Kitpass {
     palette: Palette,
     screen: Screen,
     preview_site: bool,
+    require_passkey: bool,
+    vaults: Vec<Value>,
     route: String,
     stamp: String,
     sharing: bool,
@@ -155,6 +158,8 @@ impl Kitpass {
             palette,
             screen: Connecting,
             preview_site: false,
+            require_passkey: false,
+            vaults: Vec::new(),
             route: String::new(),
             stamp: String::new(),
             sharing: false,
@@ -313,6 +318,7 @@ impl Kitpass {
     }
     fn show(&mut self, next: Screen, w: &mut Window, cx: &mut Context<Self>) {
         self.fields.clear();
+        self.vaults.clear();
         self.notes = None;
         self.notice.clear();
         self.confirm = false;
@@ -329,7 +335,7 @@ impl Kitpass {
             self.preview = Value::Null
         }
         let names: &[&str] = match next {
-            Connect => &["Private site card ID", "Shared vault card ID (optional)"],
+            Connect => &["Vault card ID"],
             Share => &["Find a member"],
             Link | RestoreDevice => &["Recovery key"],
             Unlock | Restore => &["Master password"],
@@ -385,12 +391,8 @@ impl Kitpass {
         }
         req["previewSite"] = self.preview_site.into();
         req["route"] = self.route.clone().into();
-        if action == "connect" {
-            req["siteCard"] = self.read("Private site card ID", cx).trim().into();
-            req["storeCard"] = self
-                .read("Shared vault card ID (optional)", cx)
-                .trim()
-                .into();
+        if matches!(action, "connect" | "vaults") {
+            req["vaultId"] = self.read("Vault card ID", cx).trim().into();
             req["strong"] = self.proof.into();
         }
         if matches!(action, "test" | "rotate-key") {
@@ -449,7 +451,14 @@ impl Kitpass {
         if answer["stamp"].is_string() {
             self.stamp = text(&answer["stamp"]);
         }
-        if answer["choose"] == true {
+        if let Some(cards) = answer["vaults"].as_array() {
+            self.vaults = cards.clone();
+            self.notice = if cards.is_empty() {
+                "No matching vaults. Check the Room and preview settings.".into()
+            } else {
+                String::new()
+            };
+        } else if answer["choose"] == true {
             self.show(Connect, w, cx);
         } else if answer["connected"] == true {
             self.preview_site = false;
@@ -462,8 +471,11 @@ impl Kitpass {
         } else if let Some(exists) = answer["exists"].as_bool() {
             self.route = text(&answer["route"]);
             self.sharing = answer["sharing"] == true;
+            self.require_passkey = answer["passkey"] == true;
             self.show(
-                if !exists {
+                if answer["managed"] == true {
+                    Kitshn
+                } else if !exists {
                     Setup
                 } else if answer["device"] == true {
                     Device
@@ -490,7 +502,7 @@ impl Kitpass {
         } else if answer["refresh"] == true {
             self.show(Logins, w, cx);
             self.notice = text(&answer["notice"]);
-        } else if answer["key"].is_string() {
+        } else if answer["key"].is_string() || answer["managed"] == true {
             self.session = answer;
             if !text(&self.session["code"]).is_empty() {
                 self.show(RecoveryKey, w, cx)
@@ -550,7 +562,7 @@ impl Kitpass {
                 cx.notify();
                 if let Some(path) = file {
                     view.file = path.to_string_lossy().into_owned();
-                    if action == "restore" {
+                    if action == "restore" && view.session["managed"] != true {
                         view.call("inspect", w, cx)
                     } else {
                         view.call(action, w, cx)
@@ -642,6 +654,7 @@ impl Kitpass {
             "change" => "Replace the master password and recovery key.",
             "lock" => "Lock your vault.",
             "new" => "Create a login.",
+            "unlock" if self.screen == Kitshn => "Check the current Kitshn session and Wires.",
             "unlock" if self.screen == Device => "Use your Kitshn access and device key.",
             "unlock" => "Open the vault with your password.",
             "reset" => "Reset the password with your recovery key.",
@@ -681,31 +694,118 @@ impl Kitpass {
     }
     fn form(&self, cx: &Context<Self>) -> Div {
         let card = || self.palette.card().w(px(470.)).gap_4();
-        match self.screen{
-          Connect=>{
-            return card().child(title("Connect to Kitshn"))
-             .child(self.palette.muted("Use your signed-in Kitshn account. Choose a private Active Site with KV for your encrypted vault."))
-             .child(self.input("Private site card ID"))
-             .child(self.input("Shared vault card ID (optional)"))
-             .child(self.palette.button("proof","Use Kitshn passkey session","Use a passkey login for Kitshn operations.",if self.proof{Tone::On}else{Tone::Default},cx).on_click(cx.listener(|v,_,_,cx|{v.proof=!v.proof;cx.notify()})))
-             .child(self.button("connect","Save and connect",true,cx))
-             .when(std::env::var_os("KITPASS_URL").is_none()&&self.route.is_empty()&&!Appearance::path().is_some_and(|file|file.with_file_name("connection.json").exists()),|panel|panel.child(self.button("local","Try the local preview",false,cx)))
-          }
-          Connecting=>{
-            let panel=card().child(title("Kitshn")).child(self.palette.muted(if self.busy{"Contacting Kitshn…"}else{"Check your Kitshn connection."}));
-            return if self.busy {panel}else{panel.child(self.button("retry","Try again",true,cx))}
-          },
-          Setup|Device=>{
-            let setup=self.screen==Setup;
-            let mut panel=card()
+        match self.screen {
+            Connect => {
+                let mut panel=card().child(title("Connect to Kitshn"))
+             .child(self.palette.muted("Use your signed-in Kitshn account. Choose a private vault card with previews and offline caching off."))
+             .child(self.button("vaults","Find vaults",false,cx));
+                for (index, card) in self.vaults.iter().enumerate() {
+                    let id = text(&card["id"]);
+                    panel = panel.child(
+                        row()
+                            .child(
+                                self.palette
+                                    .muted(format!(
+                                        "{} / {} · {}",
+                                        text(&card["room"]),
+                                        text(&card["name"]),
+                                        id
+                                    ))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                self.palette
+                                    .button(
+                                        ("choose", index),
+                                        "Select",
+                                        "Use this vault ID.",
+                                        Tone::Default,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.field("Vault card ID", id.clone(), false, w, cx);
+                                        cx.notify()
+                                    })),
+                            ),
+                    );
+                }
+                return panel
+                    .child(self.input("Vault card ID"))
+                    .child(
+                        self.palette
+                            .button(
+                                "proof",
+                                "Use Kitshn passkey session",
+                                "Use a passkey login for Kitshn operations.",
+                                if self.proof { Tone::On } else { Tone::Default },
+                                cx,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.proof = !v.proof;
+                                cx.notify()
+                            })),
+                    )
+                    .child(self.button("connect", "Save and connect", true, cx))
+                    .when(
+                        std::env::var_os("KITPASS_URL").is_none()
+                            && self.route.is_empty()
+                            && !Appearance::path().is_some_and(|file| {
+                                file.with_file_name("connection.json").exists()
+                            }),
+                        |panel| {
+                            panel.child(self.button("local", "Try the local preview", false, cx))
+                        },
+                    );
+            }
+            Kitshn => return card()
+                .child(title("Welcome back"))
+                .child(self.palette.muted(if self.require_passkey {
+                    "Use your Kitshn passkey session. To renew it, run kitshn login --passkey."
+                } else {
+                    "Use your signed-in Kitshn account. Your Wires control access to each login."
+                }))
+                .child(self.button(
+                    "unlock",
+                    if self.require_passkey {
+                        "Use Kitshn passkey"
+                    } else {
+                        "Continue with Kitshn"
+                    },
+                    true,
+                    cx,
+                )),
+            Connecting => {
+                let panel = card()
+                    .child(title("Kitshn"))
+                    .child(self.palette.muted(if self.busy {
+                        "Contacting Kitshn…"
+                    } else {
+                        "Check your Kitshn connection."
+                    }));
+                return if self.busy {
+                    panel
+                } else {
+                    panel.child(self.button("retry", "Try again", true, cx))
+                };
+            }
+            Setup | Device => {
+                let setup = self.screen == Setup;
+                let mut panel=card()
              .child(title(if setup{"Create your vault"}else{"Welcome back"}))
              .child(self.palette.muted(if setup{"Use your Kitshn session and this computer’s secure key store. Save a recovery key to link other devices."}else{"Use your Kitshn session on this trusted computer."}))
              .child(self.button(if setup{"setup"}else{"unlock"},"Continue with Kitshn",true,cx));
-            if setup {panel=panel.child(self.button("password","Use a master password instead",false,cx)).child(self.button("restore","Restore backup",false,cx))}
-            else{panel=panel.child(self.button("pair","Use recovery key",false,cx))}
-            return panel
-          },
-          _=>{}
+                if setup {
+                    panel = panel
+                        .child(self.button("password", "Use a master password instead", false, cx))
+                        .child(self.button("restore", "Restore backup", false, cx))
+                } else {
+                    panel = panel.child(self.button("pair", "Use recovery key", false, cx))
+                }
+                return panel;
+            }
+            _ => {}
         }
         let (heading, description, action, label) = match self.screen {
             Link => (
@@ -786,6 +886,17 @@ impl Kitpass {
         )
     }
     fn list(&self, cx: &Context<Self>) -> Div {
+        if self.session["managed"] == true && self.session["owner"] != true {
+            return self
+                .palette
+                .card()
+                .child(title("Shared with you"))
+                .child(
+                    self.palette
+                        .muted("Kitshn checks each login when you open it."),
+                )
+                .child(self.button("shares", "View shared logins", true, cx));
+        }
         let query = self.read("Search logins", cx).trim().to_lowercase();
         let mut list = column()
             .child(
@@ -805,6 +916,16 @@ impl Kitpass {
                     .border(self.palette.width())
                     .h(px(44.)),
             );
+        if self.session["managed"] == true {
+            let readers = self.session["readers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(text)
+                .collect::<Vec<_>>()
+                .join(", ");
+            list = list.child(self.palette.muted(format!("Vault access · {readers}")));
+        }
         let mut count = 0;
         for (i, item) in self.session["items"].as_array().unwrap().iter().enumerate() {
             let favorite = item["favorite"] == true;
@@ -928,6 +1049,11 @@ impl Render for Kitpass {
                     .child(title("Kitpass")),
             );
         if !self.session.is_null() && self.screen != RecoveryKey {
+            let managed = self.session["managed"] == true;
+            let limited = managed && self.session["owner"] != true;
+            if managed {
+                sidebar = sidebar.child(p.muted(text(&self.session["name"])).truncate());
+            }
             for (action, label, active) in [
                 ("vault", "Logins", self.screen == Logins),
                 ("stars", "Favorites", self.screen == Favorites),
@@ -938,18 +1064,39 @@ impl Render for Kitpass {
                     if self.session["device"] == true {
                         "Replace vault keys"
                     } else {
-                        "Switch to Kitshn"
+                        "Use a device key"
                     },
                     self.screen == Rekey,
                 ),
             ] {
+                if limited || (action == "keys" && managed) {
+                    continue;
+                }
                 sidebar = sidebar.child(self.button(action, label, active, cx));
+            }
+            if managed
+                && !limited
+                && (self.session["restoring"] == true
+                    || self.session["items"]
+                        .as_array()
+                        .is_some_and(|entries| entries.is_empty()))
+            {
+                sidebar = sidebar.child(self.button(
+                    "restore",
+                    if self.session["restoring"] == true {
+                        "Resume restore"
+                    } else {
+                        "Restore backup"
+                    },
+                    false,
+                    cx,
+                ));
             }
             if self.sharing {
                 sidebar =
                     sidebar.child(self.button("shares", "Shared logins", self.screen == Shared, cx))
             }
-            if self.session["device"] != true {
+            if !managed && self.session["device"] != true {
                 sidebar = sidebar.child(self.button(
                     "change",
                     "Change password",
@@ -970,6 +1117,7 @@ impl Render for Kitpass {
                     !self.busy
                         && self.screen != Connect
                         && self.session.is_null()
+                        && std::env::var_os("KITPASS_VAULT").is_none()
                         && std::env::var_os("KITPASS_CARD").is_none()
                         && std::env::var_os("KITPASS_URL").is_none(),
                     |sidebar| sidebar.child(self.button("settings", "Connection", false, cx)),
@@ -1038,10 +1186,9 @@ impl Render for Kitpass {
                 .palette
                 .card()
                 .child(title("Save your recovery key"))
-                .child(
-                    self.palette
-                        .muted("Save this key offline. Kitpass will write the vault after you confirm."),
-                )
+                .child(self.palette.muted(
+                    "Save this key offline. Kitpass will write the vault after you confirm.",
+                ))
                 .child(
                     div()
                         .text_sm()

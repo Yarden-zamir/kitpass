@@ -84,7 +84,8 @@ export type Envelope =
     };
 export type Vault = { box: Envelope; key: string; items: Login[] };
 export const maxValue = 256 * 1024;
-export function envelope(value: unknown): Envelope {
+export const managedBackupLimit = 12 * 1024 * 1024;
+export function envelope(value: unknown, limit = maxValue): Envelope {
   const box = value as Envelope;
   check(
     ((box?.format === 1 &&
@@ -103,7 +104,7 @@ export function envelope(value: unknown): Envelope {
         typeof box.logins === "string" &&
         typeof box.recovery === "string")) &&
       box.recovery.length === 80 &&
-      utf8.encode(JSON.stringify(box)).length <= maxValue,
+      utf8.encode(JSON.stringify(box)).length <= limit,
     "Unsupported or damaged Kitpass vault.",
   );
   try {
@@ -130,14 +131,18 @@ function loginContext(box: Envelope): Context {
     ? `device/${box.id}/logins/${box.recovery}`
     : `device/${box.id}/logins`;
 }
-export function backup(text: string) {
+export function backup(text: string, limit = maxValue) {
   try {
-    return envelope(JSON.parse(text));
+    return envelope(JSON.parse(text), limit);
   } catch {
     throw new Problem("Choose a valid encrypted Kitpass backup.");
   }
 }
-export async function save(vault: Vault, items: Login[]): Promise<Vault> {
+export async function save(
+  vault: Vault,
+  items: Login[],
+  limit = maxValue,
+): Promise<Vault> {
   validate(items);
   const plain = utf8.encode(JSON.stringify(items));
   check(plain.length <= fileLimit, "The uncompressed vault exceeds 8 MiB.");
@@ -151,12 +156,12 @@ export async function save(vault: Vault, items: Login[]): Promise<Vault> {
   );
   const box = { ...vault.box, logins };
   check(
-    JSON.stringify(box).length <= maxValue,
+    JSON.stringify(box).length <= limit,
     "The encrypted vault exceeds Kitshn’s 256 KiB limit. Save fewer logins.",
   );
   return { ...vault, items, box };
 }
-export async function createDevice(items: Login[] = []) {
+export async function createDevice(items: Login[] = [], limit = maxValue) {
   const key = random(32),
     recovery = random(32),
     id = crypto.randomUUID().replaceAll("-", "");
@@ -168,7 +173,7 @@ export async function createDevice(items: Login[] = []) {
     logins: "",
   };
   return {
-    vault: await save({ box, key: encode(key), items }, items),
+    vault: await save({ box, key: encode(key), items }, items, limit),
     code: encode(recovery),
   };
 }

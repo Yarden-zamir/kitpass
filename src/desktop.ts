@@ -1,3 +1,14 @@
+import { managed, passkey, connection } from "./native";
+import {
+  snapshot,
+  commitManaged,
+  summary,
+  accessLost,
+  imported,
+  exportManaged,
+  restoreManaged,
+  current,
+} from "./managed";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import {
   check,
@@ -12,6 +23,7 @@ import {
   Problem,
 } from "./model";
 import {
+  managedBackupLimit,
   create,
   createDevice,
   unlock,
@@ -22,6 +34,7 @@ import {
 } from "./vault";
 import {
   directory,
+  vaults,
   shared,
   share,
   revoke,
@@ -30,15 +43,14 @@ import {
   type Grant,
 } from "./sharing";
 import { openDevice, trust, route, shares, daemon, configure } from "./native";
-import { update, type store } from "./kitshn";
+import { update } from "./kitshn";
 
 // One request per child process. Only the desktop process keeps the session between calls.
 type Action = {
   action: string;
   route: string;
   grant: Grant;
-  siteCard: string;
-  storeCard: string;
+  vaultId: string;
   strong: boolean;
   previewSite: boolean;
   key?: string;
@@ -53,7 +65,7 @@ type Action = {
   id: string;
   digest?: string;
 };
-export async function desktop(sync: ReturnType<typeof store>) {
+export async function desktop() {
   check(
     !process.stdin.isTTY && !process.stdout.isTTY,
     "This interface requires pipes.",
@@ -61,14 +73,19 @@ export async function desktop(sync: ReturnType<typeof store>) {
   const input: Action = JSON.parse(await Bun.stdin.text());
   const { action, pass, again, old, path, id } = input;
   if (action === "generate") return { generated: generate() };
+  if (action === "vaults") return { vaults: vaults(input.strong) };
   if (action === "connect") {
     check(
-      !process.env.KITPASS_CARD && !process.env.KITPASS_URL,
+      !process.env.KITPASS_VAULT &&
+        !process.env.KITPASS_CARD &&
+        !process.env.KITPASS_URL,
       "Remove environment overrides first.",
     );
-    configure(input.siteCard, input.storeCard || undefined, input.strong);
+    configure(input.vaultId, undefined, input.strong);
     return { connected: true };
   }
+  if (managed && action === "status")
+    return { exists: true, managed: true, passkey, route, sharing: true };
   if (
     action === "status" &&
     !daemon &&
@@ -81,6 +98,28 @@ export async function desktop(sync: ReturnType<typeof store>) {
       lock: true,
       error: "The Kitshn connection changed. Reopen your vault.",
     };
+  if (managed) {
+    let checked = false;
+    try {
+      const state =
+        action === "unlock" ? snapshot() : current(input.stamp ?? "");
+      checked = true;
+      if (action === "unlock") return summary(state);
+      if (action === "restore")
+        return summary(await restoreManaged(state, await file()));
+      if (action === "backup")
+        return await writeBackup(await exportManaged(state));
+      return await operate(state.items, async (items) =>
+        summary(commitManaged(state, imported(state, items))),
+      );
+    } catch (error) {
+      return {
+        error: message(error),
+        lock: action !== "unlock" && (!checked || accessLost(input.stamp)),
+      };
+    }
+  }
+  const sync = connection();
   const response = await sync().catch((error) => ({
     lock: true,
     error: message(error),
@@ -129,7 +168,12 @@ export async function desktop(sync: ReturnType<typeof store>) {
     };
   }
   async function file() {
-    check((await stat(path)).size <= fileLimit, "Choose a file under 8 MiB.");
+    const limit =
+      managed && action === "restore" ? managedBackupLimit : fileLimit;
+    check(
+      (await stat(path)).size <= limit,
+      "Choose a file up to " + limit / 1024 / 1024 + " MiB.",
+    );
     return readFile(path, "utf8");
   }
   if (action === "done") {
@@ -190,87 +234,93 @@ export async function desktop(sync: ReturnType<typeof store>) {
     "Vault changed. Lock and reopen it.",
   );
   const vault = await unlock(box, input.key, "session");
-  if (action === "shares" || action === "recipients") {
-    const entry = vault.items.find((e) => e.id === id);
-    if (action === "recipients") check(entry, "Choose a saved login.");
-    return { directory: directory(), action, title: entry?.name };
-  }
-  if (action === "ask") return requestStatus(id);
-  if (action === "test" || action === "rotate-key")
-    return {
-      notice: keyAction(
-        id,
-        action === "test" ? "test" : "rotate",
-        input.digest ?? "",
-      ),
-    };
-  if (action === "identify") {
-    const { name, origin, username } = shared(id);
-    return { info: { name, origin, username, key: id } };
-  }
-  if (action === "shared") return { copy: shared(id).password };
-  if (action === "revoke") {
-    revoke(id);
-    return {
-      notice: "Wire withdrawn. Other grants and copies can remain.",
-      refresh: true,
-    };
-  }
-  if (action === "backup") {
+  if (action === "backup") return writeBackup(box);
+  return operate(vault.items, async (next) =>
+    result(await save(vault, next), true),
+  );
+  async function writeBackup(value: unknown) {
     try {
-      await writeFile(path, JSON.stringify(box), { flag: "wx", mode: 0o600 });
+      await writeFile(path, JSON.stringify(value), { flag: "wx", mode: 0o600 });
     } catch {
       throw new Problem("Choose a new, writable backup path.");
     }
     return { notice: "Encrypted backup saved." };
   }
-  if (["preview", "import", "replace"].includes(action)) {
-    const text = await file();
-    const digest = new Bun.CryptoHasher("sha256").update(text).digest("hex");
-    const plan = preview(text, vault.items);
-    if (action === "preview")
+  async function operate(
+    items: Login[],
+    commit: (items: Login[]) => Promise<unknown>,
+  ): Promise<unknown> {
+    if (action === "shares" || action === "recipients") {
+      const entry = items.find((e) => e.id === id);
+      if (action === "recipients") check(entry, "Choose a saved login.");
+      return { directory: directory(), action, title: entry?.name };
+    }
+    if (action === "ask") return requestStatus(id);
+    if (action === "test" || action === "rotate-key")
       return {
-        digest,
-        summary: `${plan.additions.length} new · ${plan.updates.length} changed · ${plan.same.length} identical · ${plan.repeated.length} repeated · ${plan.invalid.length} invalid`,
-        rows: [...plan.additions, ...plan.updates].map((e) =>
-          [
-            plan.updates.includes(e) ? "Changed" : "New",
-            e.origin,
-            e.username,
-          ].join("  ·  "),
+        notice: keyAction(
+          id,
+          action === "test" ? "test" : "rotate",
+          input.digest ?? "",
         ),
       };
-    check(input.digest === digest, "The file changed. Preview again.");
-    return result(
-      await save(vault, merge(vault.items, plan, action === "replace")),
-      true,
-    );
+    if (action === "identify") {
+      const { name, origin, username } = shared(id);
+      return { info: { name, origin, username, key: id } };
+    }
+    if (action === "shared") return { copy: shared(id).password };
+    if (action === "revoke") {
+      revoke(id);
+      return {
+        notice: "Wire withdrawn. Other grants and copies can remain.",
+        refresh: true,
+      };
+    }
+    if (["preview", "import", "replace"].includes(action)) {
+      const text = await file();
+      const digest = new Bun.CryptoHasher("sha256").update(text).digest("hex");
+      const plan = preview(text, items);
+      if (action === "preview")
+        return {
+          digest,
+          summary: `${plan.additions.length} new · ${plan.updates.length} changed · ${plan.same.length} identical · ${plan.repeated.length} repeated · ${plan.invalid.length} invalid`,
+          rows: [...plan.additions, ...plan.updates].map((e) =>
+            [
+              plan.updates.includes(e) ? "Changed" : "New",
+              e.origin,
+              e.username,
+            ].join("  ·  "),
+          ),
+        };
+      check(input.digest === digest, "The file changed. Preview again.");
+      return commit(merge(items, plan, action === "replace"));
+    }
+    const entry = items.find((e) => e.id === id);
+    check(entry || action === "save", "Login missing.");
+    if (action === "share") {
+      const result = share(entry!, input.grant);
+      return {
+        notice:
+          "Shared until " +
+          new Date(result.endsAt).toISOString().slice(11, 16) +
+          " UTC.",
+        refresh: true,
+      };
+    }
+    if (action === "detail") return { detail: entry };
+    if (action === "copy") return { copy: entry!.password };
+    const next = items.filter((e) => e !== entry);
+    if (action === "save")
+      next.push(
+        login({
+          ...input.entry,
+          id: entry?.id ?? crypto.randomUUID(),
+          favorite: entry?.favorite ?? false,
+        }),
+      );
+    else if (action === "favorite")
+      next.push({ ...entry!, favorite: !entry!.favorite });
+    else check(action === "delete", "Unknown command.");
+    return commit(next);
   }
-  const entry = vault.items.find((e) => e.id === id);
-  check(entry || action === "save", "Login missing.");
-  if (action === "share") {
-    const result = share(entry!, input.grant);
-    return {
-      notice:
-        "Shared until " +
-        new Date(result.endsAt).toISOString().slice(11, 16) +
-        " UTC.",
-      refresh: true,
-    };
-  }
-  if (action === "detail") return { detail: entry };
-  if (action === "copy") return { copy: entry!.password };
-  const next = vault.items.filter((e) => e !== entry);
-  if (action === "save")
-    next.push(
-      login({
-        ...input.entry,
-        id: entry?.id ?? crypto.randomUUID(),
-        favorite: entry?.favorite ?? false,
-      }),
-    );
-  else if (action === "favorite")
-    next.push({ ...entry!, favorite: !entry!.favorite });
-  else check(action === "delete", "Unknown command.");
-  return result(await save(vault, next), true);
 }

@@ -1,23 +1,26 @@
-import { active } from "./session";
+import { active, lock } from "./session";
 import { useState } from "react";
 import { Button } from "./appearance";
 import { check, login, message, Problem, type Login } from "./model";
 import { access, type Target } from "./browser";
 type Row = { key: string; label: string; state: string; conditions: string[] };
-async function native(action: "list" | "read", key?: string) {
+async function native(action: "list" | "read", stamp?: string, key?: string) {
   let result;
   try {
     result = await chrome.runtime.sendNativeMessage("com.kitshn.kitpass", {
       action,
+      stamp,
       key,
     });
   } catch {
+    if (stamp) await lock();
     throw new Problem("Connect this extension with the Kitpass CLI first.");
   }
+  if (result?.lock) await lock();
   check(result && !result.error, result?.error || "Check Kitshn access.");
   return result;
 }
-export function SharedView({ page }: { page?: Target }) {
+export function SharedView({ page, stamp }: { page?: Target; stamp?: string }) {
   const [list, L] = useState<{ name: string; entries: Row[] }>(),
     [busy, B] = useState(false),
     [status, S] = useState(""),
@@ -36,7 +39,7 @@ export function SharedView({ page }: { page?: Target }) {
     }
   }
   async function useLogin(key: string, action: "preview" | "fill" | "copy") {
-    const item = login((await native("read", key)).item);
+    const item = login((await native("read", stamp, key)).item);
     active();
     check(item.id === key, "Refresh shared logins.");
     const { id, name, origin, username } = item;
@@ -59,10 +62,7 @@ export function SharedView({ page }: { page?: Target }) {
   return (
     <fieldset disabled={busy} className="tool">
       <h1>Shared logins</h1>
-      <p>
-        Kitshn checks access each time. Shared passwords stay outside your
-        personal vault.
-      </p>
+      <p>Kitshn checks access each time you open, copy or fill a login.</p>
       <Button
         className="primary"
         tip="List shared keys through Kitshn."
@@ -70,7 +70,7 @@ export function SharedView({ page }: { page?: Target }) {
           run(async () => {
             P(undefined);
             L(undefined);
-            L(await native("list"));
+            L(await native("list", stamp));
           })
         }
       >
@@ -78,10 +78,12 @@ export function SharedView({ page }: { page?: Target }) {
       </Button>
       {status && <p role="status">{status}</p>}
       {!list ? (
-        <p>
-          To link Chrome, run <code>kitpass chrome {chrome.runtime.id}</code>{" "}
-          with your installed Kitpass CLI.
-        </p>
+        stamp ? null : (
+          <p>
+            To link Chrome, run <code>kitpass chrome {chrome.runtime.id}</code>{" "}
+            with your installed Kitpass CLI.
+          </p>
+        )
       ) : (
         <>
           <h2>{list.name}</h2>

@@ -1,7 +1,7 @@
 import { check, login, Problem, message, type Login } from "./model";
-import { op, shares } from "./native";
+import { op, shares, managed } from "./native";
 
-const keyPattern = /^KITPASS_[A-F0-9]{32}$/;
+export const keyPattern = /^KITPASS_[A-F0-9]{32}$/;
 const minutes = { "15m": 15, "1h": 60, "24h": 1440 };
 type Member = {
   id: string;
@@ -23,6 +23,7 @@ type Wire = {
   targetId: string;
 };
 type Meta = {
+  allowInPreviews?: boolean;
   description?: string;
   expiresAt?: number;
   warnBeforeDays?: number;
@@ -77,7 +78,29 @@ type MapState = {
   myAsks: Ask[];
   asksToAnswer: Ask[];
 };
-function context() {
+export function vaults(strong?: boolean) {
+  const map = op("state.read", {}, strong) as MapState;
+  return map.cards
+    .filter((card) =>
+      card.grants.some(
+        (g) =>
+          g.leafId === map.viewer.memberId &&
+          g.level === "control" &&
+          (g.endsAt === null || g.endsAt > Date.now()) &&
+          ((g.ops === null && g.asks === null && privateStore(card)) ||
+            g.ops?.some(
+              (op) =>
+                op.startsWith("secrets.read.") && keyPattern.test(op.slice(13)),
+            )),
+      ),
+    )
+    .map((card) => ({
+      id: card.id,
+      name: card.name,
+      room: map.rooms.find((r) => r.id === card.roomId)?.name ?? card.roomId,
+    }));
+}
+export function context() {
   check(shares, "Set a dedicated Kitshn vault for shared logins first.");
   const map = op("state.read", {}) as MapState;
   const card = map.cards.find((c) => c.id === shares);
@@ -100,7 +123,20 @@ function timed(endsAt: number | null) {
         new Date(endsAt).toISOString().slice(0, 16).replace("T", " ") +
         " UTC";
 }
-function readers(card: Card) {
+export function privateStore(card: Card) {
+  const config = card.capabilities.values_meta?.config;
+  return (
+    config?.allowInPreviews === false &&
+    !Object.entries(config.keys ?? {}).some(
+      ([key, meta]) => key.startsWith("KITPASS_") && meta.allowInPreviews,
+    ) &&
+    !config.offlineCacheTtl &&
+    !card.capabilities.workload &&
+    !card.publicView &&
+    !readers(card).some((g) => g.verifier === "everyone")
+  );
+}
+export function readers(card: Card) {
   return card.grants.filter(
     (g) =>
       g.level === "control" &&
@@ -191,6 +227,7 @@ export function directory() {
       expiresAt,
     }));
   return {
+    live: !!managed,
     name: card.name,
     room: map.rooms.find((r) => r.id === card.roomId)?.name ?? card.roomId,
     review: fingerprint({ card, map, wires }),
@@ -239,12 +276,8 @@ export function share(entry: Login, grant: Grant) {
       !readers(card).some((g) => g.verifier === "everyone"),
     "Check Pause and the vault audience.",
   );
-  const config = card.capabilities.values_meta?.config;
   check(
-    config?.allowInPreviews === false &&
-      !config.offlineCacheTtl &&
-      !card.capabilities.workload &&
-      !card.publicView,
+    privateStore(card),
     "Use a private Kitshn vault with previews and offline caching off.",
   );
   const people = new Map(map.members.map((m) => [m.id, m]));
@@ -301,18 +334,29 @@ export function share(entry: Login, grant: Grant) {
     ),
     "Sharing requires full store access to review the audience.",
   );
-  const key =
-    "KITPASS_" + crypto.randomUUID().replaceAll("-", "").toUpperCase();
+  const key = managed
+    ? entry.id
+    : "KITPASS_" + crypto.randomUUID().replaceAll("-", "").toUpperCase();
   const { name, origin, username, password } = entry;
   const endsAt =
     Date.now() + minutes[grant.duration as keyof typeof minutes] * 60000;
   try {
-    op("secrets.set", {
-      cardId: shares,
-      key,
-      preview: false,
-      value: JSON.stringify({ name, origin, username, password }),
-    });
+    if (managed) {
+      const latest = shared(key);
+      check(
+        latest.name === name &&
+          latest.origin === origin &&
+          latest.password === password &&
+          latest.username === username,
+        "Login changed. Review it again.",
+      );
+    } else
+      op("secrets.set", {
+        cardId: shares,
+        key,
+        preview: false,
+        value: JSON.stringify({ name, origin, username, password }),
+      });
     const result = op("wire.set", {
       targetKind: "card",
       targetId: shares,
@@ -363,6 +407,7 @@ export function revoke(wireId: string) {
   );
 }
 export function removeShared(key: string) {
+  check(!managed, "Use revoke to end a Wire. Use remove to delete a login.");
   const { wires } = context();
   check(
     keyPattern.test(key) &&

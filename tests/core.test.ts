@@ -11,7 +11,14 @@ import {
   search,
   validate,
 } from "../src/model";
-import { backup, create, createDevice, save, unlock } from "../src/vault";
+import {
+  managedBackupLimit,
+  backup,
+  create,
+  createDevice,
+  save,
+  unlock,
+} from "../src/vault";
 import { store, update, request } from "../src/kitshn";
 
 const entry = login({
@@ -25,6 +32,23 @@ const entry = login({
 });
 const pass = "a disposable test phrase";
 describe("Vault format", () => {
+  test("managed backups can exceed the site record limit", async () => {
+    const items = Array.from({ length: 16 }, (_, i) => ({
+      ...entry,
+      id: String(i),
+      username: String(i),
+      note: Buffer.from(crypto.getRandomValues(new Uint8Array(18000))).toString(
+        "base64",
+      ),
+    }));
+    const { vault, code } = await createDevice(items, managedBackupLimit);
+    const text = JSON.stringify(vault.box);
+    expect(text.length).toBeGreaterThan(256 * 1024);
+    expect(() => backup(text)).toThrow();
+    expect(
+      (await unlock(backup(text, managedBackupLimit), code, "recovery")).items,
+    ).toEqual(items);
+  });
   test("device keys require the right vault and authenticated ciphertext", async () => {
     const { vault, code } = await createDevice([entry]);
     const snapshot = JSON.stringify(vault.box);

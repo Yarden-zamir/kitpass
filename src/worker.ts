@@ -1,5 +1,6 @@
 import { lock } from "./session";
 import { request, type Write } from "./kitshn";
+declare const KITPASS_NATIVE_VAULT: boolean;
 declare const KITPASS_STRONG: boolean;
 declare const KITPASS_CARD_MODE: boolean;
 declare const KITPASS_ORIGIN: string;
@@ -38,6 +39,7 @@ async function relay(write?: Write) {
 }
 chrome.runtime.onMessage.addListener((payload, sender, reply) => {
   if (
+    KITPASS_NATIVE_VAULT ||
     sender.id !== chrome.runtime.id ||
     !["index.html", "index.html?full"].some(
       (path) => sender.url === chrome.runtime.getURL(path),

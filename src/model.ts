@@ -86,7 +86,8 @@ export function validate(logins: Login[]) {
     accounts.add(account);
   }
 }
-export function search(items: Login[], query: string) {
+export type LoginSummary = Omit<Login, "password">;
+export function search<T extends LoginSummary>(items: T[], query: string) {
   const q = query.trim().toLowerCase();
   return items
     .filter((item) =>
@@ -125,6 +126,9 @@ export function generate(length = 24, symbols = true) {
 }
 export const fileLimit = 8 * 1024 * 1024;
 export type Plan = ReturnType<typeof preview>;
+export type PlanSummary = {
+  [K in keyof Plan]: Plan[K] extends Login[] ? LoginSummary[] : Plan[K];
+};
 export function preview(text: string, items: Login[]) {
   check(
     new TextEncoder().encode(text).length <= fileLimit,

@@ -59,6 +59,14 @@ try {
       "/_kitshn/login/passkey",
     ),
   );
+  assert.equal(build({}, false), 0);
+  const native = JSON.parse(
+    readFileSync(join(root, "extension", "manifest.json")),
+  );
+  assert.deepEqual(native.host_permissions, []);
+  assert(native.permissions.includes("nativeMessaging"));
+  for (const name of ["app.js", "worker.js"])
+    assert(!readFileSync(join(root, "extension", name)).includes(token));
   assert.equal(build(settings, false), 0);
   const manifest = JSON.parse(
     readFileSync(join(root, "extension", "manifest.json")),
