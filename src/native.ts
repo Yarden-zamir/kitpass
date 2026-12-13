@@ -70,8 +70,13 @@ export const managed = process.env.KITPASS_VAULT || settings.vault;
 export const shares = managed || process.env.KITPASS_SHARES || settings.shares;
 export const daemon = !!cardId;
 const origin = endpoint(process.env.KITPASS_URL ?? "http://127.0.0.1:18787");
-export const passkey =
+export let passkey =
   process.env.KITPASS_PASSKEY === "1" || settings.passkey === true;
+// Each companion handles one request. An explicit passkey session can
+// strengthen the saved preference for that request only.
+export function usePasskey(strong: unknown) {
+  if (strong === true) passkey = true;
+}
 export const route = managed
   ? "Kitshn vault · " + managed
   : cardId
@@ -96,8 +101,7 @@ function checkSettings() {
 }
 // The joined CLI owns Kitshn credentials. Never echo its output or put input in argv.
 export class ApprovalPending extends Problem {}
-export function op(name: string, input: object, strong = passkey) {
-  checkSettings();
+export function kitshn() {
   const path = (process.env.PATH ?? "")
     .split(delimiter)
     .concat(
@@ -108,9 +112,13 @@ export function op(name: string, input: object, strong = passkey) {
     )
     .filter(isAbsolute)
     .join(delimiter);
-  const executable =
-    (path && Bun.which("kitshn", { PATH: path })) ||
-    join(homedir(), ".local/bin/kitshn");
+  const executable = path && Bun.which("kitshn", { PATH: path });
+  check(executable, "Install Kitshn and join this computer to your server.");
+  return { executable, path };
+}
+export function op(name: string, input: object, strong = passkey) {
+  checkSettings();
+  const { executable } = kitshn();
   const proc = spawnSync(
     executable,
     ["op", name, "--input", "-", ...(strong ? ["--passkey"] : [])],
@@ -129,12 +137,27 @@ export function op(name: string, input: object, strong = passkey) {
       "Waiting for Kitshn approval. " + (link ?? "Check your Kitshn requests."),
     );
   }
-  if (proc.status !== 0)
+  if (proc.status !== 0) {
+    const reason = proc.stderr ?? "";
+    if (reason.includes("login --server"))
+      throw new Problem("Join this computer to a Kitshn server first.");
+    if (reason.includes("login --passkey"))
+      throw new Problem("Sign in with a passkey to continue.");
+    if (
+      reason.includes("not signed in to") ||
+      reason.includes("your kitshn login to")
+    )
+      throw new Problem("Sign in with Kitshn to continue.");
+    if (proc.error)
+      throw new Problem(
+        "Kitshn did not respond. Check your connection and retry.",
+      );
     throw new Problem(
-      strong || proc.stderr?.includes("login --passkey")
-        ? "Run kitshn login --passkey and check the card grant."
-        : "Check kitshn login and the card grant. Reload before you retry.",
+      strong
+        ? "Check your Kitshn passkey session and card access."
+        : "Check your Kitshn connection and card access.",
     );
+  }
   return JSON.parse(proc.stdout);
 }
 export function connection() {

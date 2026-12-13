@@ -1,13 +1,14 @@
-# Kitpass 0.4 release checks
+# Kitpass 0.5 release checks
 
 **Use sample logins only.** Independent source reviews covered the site and managed designs. The managed review found gaps in desktop and Chrome lock behavior, large backups, restore retries and preview overrides. A second design review found additional problems with one-time approvals, access checks and partial writes. Local tests cover a single approved read, missing fingerprints, deployment changes, preview and capability restrictions, interrupted saves, oversized Chrome backups and restore cancellation. Live policy checks and an independent audit remain open.
 
 ## Local evidence
 
-Use the [verification commands](../README.md#verification) on a disposable profile. The browser suite needs a trusted Kitshn checkout. The card suite needs the installed Kitshn executable.
+Check the [user journeys](journeys.md) from a fresh installation and after session expiry. Use the [verification commands](../README.md#verification) on a disposable profile. The browser suite needs a trusted Kitshn checkout. The card suite needs the installed Kitshn executable.
 
 | Boundary          | What the tests check                                                                                                                                        | What remains                                                                                   |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Sign-in and setup | Browser handoff with a simulated CLI, passkey comparison code, cancellation, access loss, empty card creation, Chrome link and unlink | Real browser and passkey, server permissions and Chrome policy |
 | Cross-card secrets | Metadata discovery, direct reads, Ask retry, view-only drafts, passkey routes, Chrome opt-in and stale callers | Real approval delivery and cross-Member access changes |
 | Kitshn vaults     | Discovery, normal and passkey routes, per-key preview checks, session loss, real Chrome toolbar action, Wire updates, large backups and interrupted restore | Real passkey enrollment and independent server enforcement                                     |
 | Vault and backups | Wrong keys, edited ciphertext, malformed data, version conflicts, fresh keys on restore, old links rejected                                                 | External cryptography review and a restore drill on a second physical device                   |

@@ -53,6 +53,18 @@ export async function lock(expiredOnly = false) {
   channel.postMessage("lock");
   closePage();
 }
+// A browser sign-in can change the Member for every extension surface.
+export async function beforeSignIn() {
+  active();
+  await serial(async () => {
+    active();
+    epoch = crypto.randomUUID();
+    await chrome.storage.session.set({ session: null, epoch });
+    await chrome.alarms.clear("lock");
+    channel.postMessage("lock");
+  });
+  active();
+}
 export async function resume(principal: string) {
   if (location.protocol !== "chrome-extension:") return;
   return serial(async () => {

@@ -55,7 +55,24 @@ const state = {
   viewer: { memberId: "member", name: "Member" },
   zone: "vault.example.invalid",
   pauseMode: "off",
-  rooms: [{ id: "room", name: "Personal" }],
+  rooms: [
+    {
+      id: "room",
+      name: "Personal",
+      wires: [
+        {
+          id: "own",
+          who: "member",
+          whoName: "Member",
+          level: "control",
+          ops: null,
+          asks: null,
+          needsPasskey: false,
+          endsAt: null,
+        },
+      ],
+    },
+  ],
   cards: [store],
   members: ["member", "friend", "approver", "everyone"].map((id) => ({
     id,
@@ -118,6 +135,16 @@ const api = createServer(async (req, res) => {
     });
   if (deny) return refuse();
   if (ask) return send({ ok: false, askId: "test-ask" });
+  if (op === "card.create") {
+    assert.deepEqual(body, {
+      name: "Fresh",
+      roomId: "room",
+      placeId: null,
+      capabilities: { values_meta: { allowInPreviews: false } },
+    });
+    state.cards.push({ ...store, id: "fresh", name: body.name });
+    return ok({ cardId: "fresh", changeId: "change" });
+  }
   if (op === "state.read") return ok(state);
   if (op === "deploy.context")
     return ok({
@@ -257,6 +284,7 @@ const env = {
   KITPASS_URL: url,
   KITPASS_TEST_KEYS: root,
   KITSHN_SERVER: url,
+  KITSHN_CLOUDFLARED: join(root, "no-browser"),
   KITSHN_TOKEN: "sample:synthetic",
   KITPASS_CARD: "site",
   KITPASS_SHARES: "shared",
@@ -378,6 +406,64 @@ try {
       strong: false,
     });
     assert.equal(options.length, 1);
+    const owner = state.rooms[0].wires[0];
+    const top = {
+      id: "kitshn",
+      name: "Kitshn",
+      wires: [{ ...owner, id: "top" }],
+    };
+    state.rooms.push(top);
+    const choices = async () => (await picker({ action: "rooms" })).rooms;
+    assert.deepEqual(
+      (await choices()).map((r) => r.name),
+      ["Personal"],
+    );
+    top.wires[0].ops = ["card.move"];
+    assert.deepEqual(await choices(), []);
+    const team = { id: "team", kind: "set", memberIds: ["everyone"] };
+    state.members.push(team);
+    top.wires[0] = { ...owner, who: "team", whoName: "Team" };
+    assert.deepEqual(await choices(), []);
+    state.rooms[0].wires = [];
+    team.memberIds = ["identity"];
+    const concealed = await choices();
+    assert.equal(concealed.length, 1);
+    assert.equal(concealed[0].hidden, true);
+    state.members.push({
+      id: "identity",
+      kind: "identity",
+      memberIds: ["member"],
+    });
+    assert.equal((await choices())[0].hidden, false);
+    assert.match(
+      (
+        await picker({
+          action: "create-vault",
+          choice: concealed[0].choice,
+          id: "Fresh",
+        })
+      ).error,
+      /changed/,
+    );
+    state.members.splice(-2);
+    state.rooms.pop();
+    state.rooms[0].wires = [owner];
+    const { rooms } = await picker({ action: "rooms" });
+    const create = {
+      action: "create-vault",
+      choice: rooms[0].choice,
+      id: "Fresh",
+    };
+    state.rooms[0].wires[0].who = "everyone";
+    assert.match((await picker(create)).error, /access changed/);
+    state.rooms[0].wires[0].who = "member";
+    assert.match((await picker({ ...create, id: "  " })).error, /name/);
+    const created = await picker(create);
+    assert.equal(created.created, "Fresh");
+    assert.equal((await picker({ action: "status" })).choose, true);
+    assert.match((await picker(create)).error, /already exists/);
+    assert.equal(calls.filter((c) => c.op === "card.create").length, 1);
+    assert.equal(state.cards.pop().id, "fresh");
     store.publicView = true;
     assert.deepEqual(
       (await picker({ action: "vaults", strong: false })).vaults,
@@ -400,6 +486,19 @@ try {
       calls.length && calls.every((c) => !c.path.startsWith("/op/passkey/")),
     );
     calls.length = 0;
+    const elevated = await picker({
+      action: "unlock",
+      route: "Kitshn vault · shared",
+      strong: true,
+    });
+    assert.equal(elevated.passkey, true);
+    assert(
+      calls.length && calls.every((c) => c.path.startsWith("/op/passkey/")),
+    );
+    assert.equal(
+      JSON.parse(readFileSync(join(root, "connection.json"), "utf8")).passkey,
+      false,
+    );
     await cli(["connect", "--passkey"], ["1"]);
     assert.deepEqual(
       JSON.parse(readFileSync(join(root, "connection.json"), "utf8")),
@@ -519,6 +618,31 @@ try {
     deny = false;
   } else assert.equal(value.format, 2);
   assert(!JSON.stringify(value).includes("sample"));
+  if (managed) {
+    const executable = await command("/usr/bin/which", ["kitshn"], env);
+    assert(executable.startsWith("/") && !executable.includes("'"));
+    writeFileSync(
+      join(root, "kitshn"),
+      `#!/bin/sh
+if [ "$1" = login ]; then
+  if [ "$2" != --passkey ]; then exit 1; fi
+  echo private-output
+  echo "kitshn: confirm your passkey in a browser (desktop or phone):" >&2
+  echo "  code: DEMO-1234" >&2
+  /bin/sleep 1
+  echo ok > "$HOME/demo-session"
+  exit 0
+fi
+if [ "$KITPASS_TEST_MANAGED" = 1 ] && [ ! -f "$HOME/demo-session" ]; then
+  echo "not signed in to example.invalid" >&2
+  exit 1
+fi
+exec '${executable}' "$@"
+`,
+      { mode: 0o700 },
+    );
+    env.PATH = root + ":" + env.PATH;
+  }
   if (process.env.KITPASS_NATIVE)
     await command(
       "cargo",
@@ -538,6 +662,7 @@ try {
         ...(managed
           ? {
               KITPASS_TEST_MANAGED: "1",
+              KITPASS_PASSKEY: "1",
               KITPASS_CONFIG_DIR: join(root, "desktop"),
             }
           : {}),
@@ -655,12 +780,17 @@ try {
         passkey: false,
       });
       assert((await host({ action: "vault.open" })).error);
+      assert.equal(
+        (await host({ action: "vault.account", strong: true })).account.strong,
+        true,
+      );
+      assert.equal(calls.at(-1).path, "/op/passkey/state.read");
       const solo = await host({ action: "vault.catalog", strong: true });
       assert(solo.catalog.entries.some((row) => row.key === "APPROVAL"));
       deny = true;
       const upgrade = await host({ action: "vault.catalog", strong: true });
       assert.equal(upgrade.lock, false);
-      assert.match(upgrade.error, /login --passkey/);
+      assert.match(upgrade.error, /passkey session/);
       assert(
         (
           await host({
@@ -672,7 +802,10 @@ try {
       );
       deny = false;
       env.KITPASS_CONFIG_DIR = root;
-      assert.match((await host({ action: "vault.catalog" })).error, /Register/);
+      assert.match(
+        (await host({ action: "vault.catalog" })).error,
+        /Link this extension again/,
+      );
       await cli(["chrome", id]);
     }
     const stamp = managed
@@ -761,7 +894,10 @@ try {
       assert(![...secrets.keys()].some((k) => k.startsWith("KITPASS_BACKUP_")));
       for (const key of bigKeys) secrets.delete(key);
       await cli(["connect", "another", "--passkey"]);
-      assert.match((await host({ action: "vault.open" })).error, /Register/);
+      assert.match(
+        (await host({ action: "vault.open" })).error,
+        /Link this extension again/,
+      );
       await cli(["connect", "shared", "--passkey"]);
       state.viewer.memberId = "friend";
       store.grants.push({ ...wire, leafId: "friend", wireId: wire.id });
@@ -803,7 +939,43 @@ try {
         const worker =
           ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent("serviceworker"));
         const extensionId = new URL(worker.url()).host;
-        await cli(["chrome", extensionId, ...(managed ? ["--secrets"] : [])]);
+        if (managed) {
+          const welcome = await ctx.newPage();
+          await welcome.setViewportSize({ width: 390, height: 580 });
+          await welcome.goto(
+            "chrome-extension://" + extensionId + "/index.html?full",
+          );
+          await welcome.getByText("Copy link ID").waitFor({ timeout: 6000 });
+          assert.equal(await welcome.locator("code").innerText(), extensionId);
+          assert(
+            await welcome.evaluate(
+              () => document.body.scrollWidth <= innerWidth,
+            ),
+          );
+          if (process.env.KITPASS_SHOTS)
+            await welcome.screenshot({
+              path: join(process.env.KITPASS_SHOTS, "chrome-link.png"),
+              fullPage: true,
+            });
+          await welcome.close();
+          const link = JSON.parse(
+            await cli(
+              ["--desktop"],
+              [
+                JSON.stringify({
+                  action: "chrome-link",
+                  id: extensionId,
+                  strong: true,
+                }),
+              ],
+            ),
+          );
+          assert(
+            link.chrome.current &&
+              link.chrome.secrets &&
+              link.chrome.extension === extensionId,
+          );
+        } else await cli(["chrome", extensionId]);
         registered = extensionId;
         const manifest = "com.kitshn.kitpass.json";
         const source = join(
@@ -869,6 +1041,19 @@ try {
           );
           await wait("Use Kitshn passkey");
           await shot("managed-gate");
+          await click("Sign in with a passkey");
+          await wait("DEMO-1234");
+          await shot("chrome-passkey");
+          await click("Cancel sign-in");
+          await wait("Use Kitshn passkey");
+          await click("Sign in with a passkey");
+          await wait("DEMO-1234");
+          await wait("Kitshn verified your session.");
+          assert(
+            !(await full.locator("body").innerText()).includes(
+              "private-output",
+            ),
+          );
           await full.evaluate(() =>
             Object.defineProperty(navigator, "clipboard", {
               configurable: true,
@@ -927,6 +1112,7 @@ try {
           await wait("Kitshn is paused");
           assert.equal(await full.locator(".secret-row").count(), 0);
           state.pauseMode = "off";
+          await click("Check session");
           await click("Use Kitshn passkey");
           await wait("Doc site");
           assert.equal(await full.locator("input[type=password]").count(), 0);
@@ -1055,7 +1241,8 @@ try {
           await wait("Doc site");
           deny = true;
           await click("Edit");
-          await wait("Use Kitshn passkey");
+          await wait("Access or vault changed");
+          await wait("Sign in with a passkey");
           assert.equal(await full.getByText("private note").count(), 0);
           assert(
             !(await worker.evaluate(
@@ -1064,7 +1251,7 @@ try {
             )),
           );
           deny = false;
-          await wait("Access or vault changed");
+          await click("Check session");
           state.viewer.memberId = "friend";
           store.grants.push({ ...wire, leafId: "friend", wireId: wire.id });
           await click("Use Kitshn passkey");

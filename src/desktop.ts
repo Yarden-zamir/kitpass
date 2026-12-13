@@ -1,5 +1,8 @@
+import { roomChoices, createVault } from "./setup";
+import { account } from "./auth";
+import { chromeLink, install } from "./chrome-host";
 import { catalogCommand, type CatalogCommand } from "./catalog";
-import { managed, passkey, connection } from "./native";
+import { managed, passkey, connection, usePasskey } from "./native";
 import {
   snapshot,
   commitManaged,
@@ -75,9 +78,18 @@ export async function desktop() {
   );
   const input: Action = JSON.parse(await Bun.stdin.text());
   const { action, pass, again, old, path, id } = input;
+  if (managed && action !== "chrome-link") usePasskey(input.strong);
   if (["catalog", "secret", "wire-request"].includes(action))
     return catalogCommand(input);
+  if (action === "account")
+    return { account: account(passkey || input.strong, managed) };
+  if (action === "chrome-link") install(id, input.strong === true);
+  if (["chrome-status", "chrome-link", "chrome-unlink"].includes(action))
+    return { chrome: chromeLink(action === "chrome-unlink"), vault: !!managed };
   if (action === "generate") return { generated: generate() };
+  if (action === "rooms") return { rooms: roomChoices(input.strong) };
+  if (action === "create-vault")
+    return createVault(input.choice, id, input.strong);
   if (action === "vaults") return { vaults: vaults(input.strong) };
   if (action === "connect") {
     check(

@@ -35,9 +35,9 @@ export async function native<T>(
       ...fields,
     });
   } catch {
-    if (action !== "status" && action !== "open")
+    if (action !== "status" && action !== "open" && action !== "account")
       throw new StaleVault("Kitpass disconnected.");
-    throw new Problem("Connect this extension with the Kitpass CLI first.");
+    throw new Problem("Check the Chrome link in Kitpass desktop.");
   }
   checkActive();
   if (result?.lock) throw new StaleVault(result.error);
@@ -45,7 +45,7 @@ export async function native<T>(
   if (action === "status" || action === "open")
     check(
       !KITPASS_STRONG || result.passkey,
-      "Use kitpass connect --passkey.",
+      "Choose a vault with a passkey session in Kitpass desktop.",
     );
   return result;
 }

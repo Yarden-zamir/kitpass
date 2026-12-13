@@ -1,3 +1,4 @@
+import { signIn } from "./auth";
 import { catalog, useSecret } from "./catalog";
 import { managed, daemon } from "./native";
 import {
@@ -151,6 +152,20 @@ async function main() {
   ) {
     install(arg, extra.length === 1);
     return console.log("Linked the Kitpass extension.");
+  }
+  if (cmd === "--sign-in") {
+    check(
+      !process.stdin.isTTY && !process.stdout.isTTY,
+      "Start sign-in in Kitpass.",
+    );
+    const send = (value: object) =>
+      process.stdout.write(JSON.stringify(value) + "\n");
+    try {
+      send(await signIn(arg === "--passkey", (code) => send({ code })));
+    } catch (error) {
+      send({ error: message(error) });
+    }
+    return;
   }
   if (cmd === "--desktop") {
     try {

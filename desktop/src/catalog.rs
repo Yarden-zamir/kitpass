@@ -37,6 +37,9 @@ impl Kitpass {
                 self.notice.clone()
             }));
         }
+        if !self.notice.is_empty() && !self.busy && self.directory["strong"] != true {
+            list = list.child(self.button("lock", "Back to sign-in", false, cx));
+        }
         let mut count = 0;
         for (i, item) in rows.iter().enumerate() {
             if !["card", "cardId", "room", "key", "access"]

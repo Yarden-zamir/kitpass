@@ -11,23 +11,37 @@ type Row = {
   state: string;
   conditions: string[];
 };
-async function native(action: "list" | "read", stamp?: string, key?: string) {
+async function native(
+  action: "list" | "read",
+  strong?: boolean,
+  stamp?: string,
+  key?: string,
+) {
   let result;
   try {
     result = await chrome.runtime.sendNativeMessage("com.kitshn.kitpass", {
       action,
+      strong,
       stamp,
       key,
     });
   } catch {
     if (stamp) await lock();
-    throw new Problem("Connect this extension with the Kitpass CLI first.");
+    throw new Problem("Check the Chrome link in Kitpass desktop.");
   }
   if (result?.lock) await lock();
   check(result && !result.error, result?.error || "Check Kitshn access.");
   return result;
 }
-export function SharedView({ page, stamp }: { page?: Target; stamp?: string }) {
+export function SharedView({
+  page,
+  stamp,
+  strong,
+}: {
+  strong?: boolean;
+  page?: Target;
+  stamp?: string;
+}) {
   const [list, L] = useState<{ name: string; entries: Row[] }>(),
     [busy, B] = useState(false),
     [status, S] = useState(""),
@@ -49,7 +63,7 @@ export function SharedView({ page, stamp }: { page?: Target; stamp?: string }) {
     { key, oneShot }: Row,
     action: "preview" | "fill" | "copy",
   ) {
-    const item = login((await native("read", stamp, key)).item);
+    const item = login((await native("read", strong, stamp, key)).item);
     active();
     check(item.id === key, "Refresh shared logins.");
     const { id, name, origin, username } = item;
@@ -81,7 +95,7 @@ export function SharedView({ page, stamp }: { page?: Target; stamp?: string }) {
           run(async () => {
             P(undefined);
             L(undefined);
-            L(await native("list", stamp));
+            L(await native("list", strong, stamp));
           })
         }
       >

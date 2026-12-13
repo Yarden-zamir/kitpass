@@ -11,7 +11,7 @@ fn main() {
         let device = std::env::var_os("KITPASS_TEST_DEVICE").is_some();
         cx.spawn_in(w, async move |this, cx| {
             let mut step = if std::env::var_os("KITPASS_TEST_MANAGED").is_some() {
-                -5
+                -12
             } else {
                 0
             };
@@ -32,6 +32,17 @@ fn main() {
                 let finished = this
                     .update_in(cx, |v, w, cx| {
                         if v.busy {
+                            if let Some(login) = &v.login {
+                                if !login.code.is_empty() {
+                                    assert_eq!(login.code, "DEMO-1234");
+                                    if let Ok(dir) = std::env::var("KITPASS_SHOTS") {
+                                        w.render_to_image()
+                                            .unwrap()
+                                            .save(PathBuf::from(dir).join("confirm.png"))
+                                            .unwrap();
+                                    }
+                                }
+                            }
                             return false;
                         }
                         if sharing {
@@ -42,6 +53,43 @@ fn main() {
                                     .unwrap();
                             }
                             match step {
+                                -12 => {
+                                    assert!(v.screen == Connect);
+                                    assert!(v.account.is_null());
+                                    assert!(v.notice.contains("Sign in with Kitshn"));
+                                    v.perform("passkey-login", w, cx);
+                                    v.activity = Instant::now() - IDLE;
+                                    assert!(!v.expire(w, cx));
+                                }
+                                -11 => {
+                                    assert_eq!(v.account["name"], "Member");
+                                    assert_eq!(v.account["strong"], true);
+                                    v.perform("chrome-status", w, cx)
+                                }
+                                -10 => {
+                                    assert!(v.screen == ChromeLink);
+                                    assert_eq!(v.directory["linked"], false);
+                                    v.field("Extension link ID", "a".repeat(32), false, w, cx);
+                                    v.proof = true;
+                                    v.perform("chrome-link", w, cx)
+                                }
+                                -9 => {
+                                    assert_eq!(v.directory["secrets"], true);
+                                    v.perform("chrome-unlink", w, cx)
+                                }
+                                -8 => {
+                                    assert_eq!(v.directory["linked"], false);
+                                    v.perform("back-chrome", w, cx)
+                                }
+                                -7 => {
+                                    assert!(v.screen == Connect && v.proof);
+                                    v.perform("rooms", w, cx)
+                                }
+                                -6 => {
+                                    assert!(v.screen == NewVault);
+                                    assert_eq!(v.directory["rooms"][0]["name"], "Personal");
+                                    v.perform("lock", w, cx)
+                                }
                                 -5 => {
                                     assert!(v.screen == Connect);
                                     v.proof = true;

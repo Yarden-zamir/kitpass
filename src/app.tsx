@@ -1,5 +1,7 @@
+import { SignIn } from "./connection";
+import type { Account } from "./auth";
 import type { Catalog } from "./catalog";
-import { native, nativeVault, type ManagedView } from "./browser";
+import { native as sendNative, nativeVault, type ManagedView } from "./browser";
 import {
   active as checkActive,
   lock,
@@ -322,10 +324,27 @@ function GateForm({
   );
 }
 
+function sessionId(view: ManagedView) {
+  return (view.passkey ? "passkey:" : "") + view.scope;
+}
 function App() {
   const [managed, setManaged] = useState<ManagedView>();
   const [catalog, setCatalog] = useState<Catalog>();
   const [secretQuery, filterSecrets] = useState("");
+  const [account, setAccount] = useState<Account>();
+  function native<T>(action: string, fields: object = {}) {
+    return sendNative<T>(action, {
+      strong: managed?.passkey || account?.strong,
+      ...fields,
+    });
+  }
+  async function verify(strong = account?.strong ?? false) {
+    setAccount(undefined);
+    const result = await sendNative<{ account: Account }>("account", {
+      strong,
+    });
+    setAccount(result.account);
+  }
   const [connection, setConnection] = useState<{
     vault?: string;
     secrets: boolean;
@@ -333,13 +352,16 @@ function App() {
   }>();
   const csv = useRef("");
   async function openManaged(expected?: string) {
-    const result = await native<ManagedView>("open").catch(async (error) => {
+    const result = await native<ManagedView>(
+      "open",
+      expected ? { strong: expected.startsWith("passkey:") } : {},
+    ).catch(async (error) => {
       if (expected) await lock();
       throw error;
     });
-    if (expected && result.scope !== expected) return lock();
+    if (expected && sessionId(result) !== expected) return lock();
     activity.current = Date.now();
-    await remember(result.scope, "native");
+    await remember(sessionId(result), "native");
     setManaged(result);
     change(result.owner ? "vault" : "shared");
   }
@@ -436,8 +458,8 @@ function App() {
             sessionStorage.setItem(
               "kitpass.lockReason",
               catalog
-                ? error.message.includes("login --passkey")
-                  ? "Run kitshn login --passkey and reopen Kitshn secrets."
+                ? error.message.includes("passkey")
+                  ? "Sign in with a passkey and reopen Kitshn secrets."
                   : error.message.startsWith("Kitshn is paused")
                     ? "Kitshn is paused. Try again after access resumes."
                     : "Access changed. Reopen Kitshn secrets."
@@ -493,11 +515,15 @@ function App() {
       if (nativeVault) {
         setConnection(await native("status"));
         const scope = await resume("native");
-        if (scope) await openManaged(scope);
         const reason = sessionStorage.getItem("kitpass.lockReason");
-        if (reason) {
-          E(reason);
-          sessionStorage.removeItem("kitpass.lockReason");
+        sessionStorage.removeItem("kitpass.lockReason");
+        try {
+          if (scope) await openManaged(scope);
+          else await verify();
+          if (reason) E(reason);
+        } catch (error) {
+          if (!reason || error instanceof StaleVault) throw error;
+          E(reason + " " + message(error));
         }
         return;
       }
@@ -536,7 +562,8 @@ function App() {
     function active(event: Event) {
       if (expire() || !event.isTrusted) return;
       activity.current = Date.now();
-      if (managed) void remember(managed.scope, "native", true).catch(() => {});
+      if (managed)
+        void remember(sessionId(managed), "native", true).catch(() => {});
       if (extension && vault)
         void remember(vault.key, record!.principal!, true).catch(() => {});
       if (event instanceof KeyboardEvent) {
@@ -738,7 +765,12 @@ function App() {
       )}
     </>
   );
-  function browse(strong = catalog?.strong ?? connection?.passkey) {
+  function browse(
+    strong = catalog?.strong ??
+      managed?.passkey ??
+      account?.strong ??
+      connection?.passkey,
+  ) {
     void task(async () => {
       const result = await native<{ catalog: Catalog }>("catalog", {
         strong,
@@ -818,6 +850,14 @@ function App() {
               </Button>
             </div>
             {feedback}
+            {error && (
+              <Button
+                tip="Lock Kitpass to renew your session."
+                onClick={() => void lock()}
+              >
+                Back to sign-in
+              </Button>
+            )}
             {!catalog.entries.length ? (
               <p>
                 No visible secrets. Check your Kitshn Member and Wires. This
@@ -912,54 +952,98 @@ function App() {
             {expand}
           </div>
           <fieldset disabled={busy}>
-            <h1>{connection?.vault ? "Welcome back" : "Connect to Kitshn"}</h1>
-            {connection?.vault ? (
-              <>
-                <p>
-                  {connection.passkey
-                    ? "Use your Kitshn passkey session."
-                    : "Use your signed-in Kitshn account."}
-                </p>
-                <Button
-                  className="primary"
-                  disabled={busy}
-                  tip="Check your Kitshn access."
-                  onClick={() => void task(() => openManaged())}
-                >
-                  <Unlock />
-                  {connection.passkey
-                    ? "Use Kitshn passkey"
-                    : "Continue with Kitshn"}
-                </Button>
-              </>
-            ) : connection?.secrets ? (
-              <p>
-                Browse cards with your Kitshn account. You can connect a login
-                vault later.
-              </p>
+            {connection ? (
+              <SignIn
+                strong={connection.passkey}
+                verify={(strong) => void task(() => verify(strong))}
+                complete={(result) => {
+                  setAccount(result.account);
+                  E(result.error || "");
+                  N(
+                    result.account?.kind === "person"
+                      ? "Kitshn verified your session."
+                      : "",
+                  );
+                }}
+              >
+                <h1>
+                  {account?.vault ||
+                    (connection.vault ? "Open your vault" : "Kitshn secrets")}
+                </h1>
+                {account && (
+                  <>
+                    <p>
+                      <strong>
+                        {account.name} · {account.kind}
+                      </strong>
+                      <br />
+                      {account.zone} ·{" "}
+                      {account.strong
+                        ? "Kitshn passkey session"
+                        : "Kitshn session"}
+                    </p>
+                    {account.kind !== "person" && (
+                      <p>
+                        Kitshn uses a non-person Member. Your environment can
+                        override browser sign-in.
+                      </p>
+                    )}
+                    {account.paused ? (
+                      <p>Kitshn is paused. Check again when access resumes.</p>
+                    ) : (
+                      <>
+                        {connection.vault ? (
+                          <Button
+                            className="primary"
+                            tip="Check your Kitshn access."
+                            onClick={() => void task(() => openManaged())}
+                          >
+                            <Unlock />
+                            {connection.passkey
+                              ? "Use Kitshn passkey"
+                              : "Continue with Kitshn"}
+                          </Button>
+                        ) : (
+                          <p>
+                            To save logins, choose a vault in Kitpass desktop
+                            and link Chrome again.
+                          </p>
+                        )}
+                        {browseButton}
+                      </>
+                    )}
+                  </>
+                )}
+              </SignIn>
             ) : busy ? (
               <p>Checking Kitpass…</p>
             ) : (
               <>
+                <h1>Link Chrome</h1>
                 <p>
-                  Connect your private vault in Kitpass. Then link this
-                  extension from the terminal.
+                  Open Kitpass desktop. Select Link Chrome on the welcome
+                  screen. Paste this extension’s link ID there.
                 </p>
-                <code>kitpass chrome {chrome.runtime.id}</code>
+                <code>{chrome.runtime.id}</code>
+                <Button
+                  tip="Copy this extension’s link ID."
+                  onClick={() => copied(chrome.runtime.id, true)}
+                >
+                  Copy link ID
+                </Button>
                 <p>
-                  To browse secrets across cards, add <code>--secrets</code>.
-                  This also works without a vault.
+                  Choose whether to allow secrets across cards. You can use that
+                  option without a vault.
                 </p>
                 <Button
                   className="primary"
-                  tip="Check the native connection."
+                  tip="Check the desktop link."
                   onClick={() => location.reload()}
                 >
                   Try again
                 </Button>
               </>
             )}
-            {browseButton}
             {feedback}
           </fieldset>
         </section>
@@ -1282,7 +1366,11 @@ function App() {
               </div>
             </form>
           ) : mode === "shared" ? (
-            <SharedView page={page} stamp={managed?.stamp} />
+            <SharedView
+              strong={managed?.passkey}
+              page={page}
+              stamp={managed?.stamp}
+            />
           ) : mode === "security" ? (
             <section className="tool">
               {managed ? (

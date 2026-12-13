@@ -1,5 +1,15 @@
 # Security model
 
+## Sign-in and setup
+
+Kitpass asks the installed Kitshn CLI to open the browser only after a sign-in action. The CLI owns the browser URLs, tokens and session files. Kitpass discards login stdout and filters stderr for the passkey comparison code and known errors. It checks the actual Member with `state.read`. A successful browser login can leave a different caller active if the environment supplies a separate identity.
+
+Sign-in can change the Kitshn account for other clients on this computer. Close open vaults first. Chrome clears its session and signals other extension views to lock before sign-in. Cancellation stops the local attempt. It cannot undo a session that Kitshn already saved. A new ordinary Kitshn login can replace an existing passkey session. Check the Member and your Wires after a change.
+
+Desktop offers Rooms with full control and flags groups whose membership Kitshn hides. It excludes the built-in top Room, known public groups and incompatible control Wires. It checks the visible Room, parent and top-level Wires again before creation. Kitshn can hide group members. The server checks access at creation. The vault picker checks effective card grants after creation. A separate choice saves the connection. Creation and verification are separate operations. An interruption or concurrent change can leave an empty card in the Room.
+
+See [sign-in states and actions](journeys.md).
+
 ## Kitshn vaults
 
 The default clients trust the signed-in Kitshn caller, the local Kitshn executable and the Kitshn service. Kitshn seals the secrets and can decrypt them. Anyone with sufficient card access can read them through Kitshn. Lock hides local data. It does not revoke Kitshn access or demand a new biometric check. Secure every grant path to the card, including Room grants.

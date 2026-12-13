@@ -72,7 +72,12 @@ type Ask = {
 export type MapState = {
   zone: string | null;
   pauseMode: string;
-  rooms: { id: string; name: string; parentRoomId?: string | null }[];
+  rooms: {
+    wires: Wire[];
+    id: string;
+    name: string;
+    parentRoomId?: string | null;
+  }[];
   cards: Card[];
   members: Member[];
   viewer: { memberId: string; name: string };
@@ -81,7 +86,7 @@ export type MapState = {
 };
 export const live = (g: { endsAt: number | null }) =>
   g.endsAt === null || g.endsAt > Date.now();
-const broad = (g: Effective) =>
+const broad = (g: Pick<Effective, "ops">) =>
   !g.ops || g.ops.some((o) => ["*", "secrets.*", "secrets.read.*"].includes(o));
 export function grantsLogin(g: Effective) {
   return (
@@ -205,6 +210,26 @@ function timed(endsAt: number | null) {
         new Date(endsAt).toISOString().slice(0, 16).replace("T", " ") +
         " UTC";
 }
+export function conflictsWithVault(g: Pick<Effective, "level" | "ops">) {
+  return (
+    g.level === "control" &&
+    g.ops?.some(
+      (o) =>
+        (o.startsWith("secrets.read.KITPASS_") &&
+          !keyPattern.test(o.slice(13))) ||
+        (!broad(g) &&
+          [
+            "secrets.set",
+            "secrets.delete",
+            "card.*",
+            "card.set_capability",
+            "card.move",
+            "wire.*",
+            "wire.set",
+          ].includes(o)),
+    )
+  );
+}
 export function privateStore(card: Card, dedicated = !!managed) {
   const config = card.capabilities.values_meta?.config;
   return (
@@ -222,21 +247,7 @@ export function privateStore(card: Card, dedicated = !!managed) {
         g.level === "control" &&
         (g.verifier === "everyone" ||
           g.leafId === "everyone" ||
-          g.ops?.some(
-            (o) =>
-              (o.startsWith("secrets.read.KITPASS_") &&
-                !keyPattern.test(o.slice(13))) ||
-              (!broad(g) &&
-                [
-                  "secrets.set",
-                  "secrets.delete",
-                  "card.*",
-                  "card.set_capability",
-                  "card.move",
-                  "wire.*",
-                  "wire.set",
-                ].includes(o)),
-          )),
+          conflictsWithVault(g)),
     ) &&
     !card.publicView
   );

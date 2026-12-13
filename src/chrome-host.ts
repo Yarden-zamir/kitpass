@@ -1,6 +1,7 @@
+import { account, signIn } from "./auth";
 import { catalogCommand } from "./catalog";
 // Only the explicitly registered Kitpass extension can use this host. No generic op forwarding.
-import { managed, passkey, shares } from "./native";
+import { managed, passkey, shares, usePasskey } from "./native";
 import {
   snapshot,
   accessLost,
@@ -15,6 +16,8 @@ import {
 } from "./managed";
 import { login, preview, merge, fileLimit } from "./model";
 import {
+  existsSync,
+  unlinkSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
@@ -50,9 +53,13 @@ function folder() {
 export function install(id: string, secrets = false) {
   check(
     /^[a-p]{32}$/.test(id) && !!Bun.main.startsWith("/$bunfs/"),
-    "Use the compiled CLI and the installed Kitpass extension ID.",
+    "Copy the link ID from the Kitpass extension.",
   );
-  check(managed || shares || secrets, "Run kitpass connect first.");
+  check(
+    managed || shares || secrets,
+    "Choose a vault or allow secrets across cards.",
+  );
+  chromeLink();
   const dir = folder();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(
@@ -66,6 +73,25 @@ export function install(id: string, secrets = false) {
     }),
     { mode: 0o600 },
   );
+}
+export function chromeLink(remove = false) {
+  const file = join(folder(), host + ".json");
+  if (!existsSync(file)) return { linked: false };
+  const entry = JSON.parse(readFileSync(file, "utf8"));
+  check(
+    entry.name === host && entry.path === process.execPath,
+    "A different Kitpass installation manages Chrome.",
+  );
+  if (remove) {
+    unlinkSync(file);
+    return { linked: false };
+  }
+  return {
+    linked: true,
+    current: [registration, withSecrets].includes(entry.description),
+    secrets: entry.description === withSecrets,
+    extension: entry.allowed_origins?.[0]?.split("/")[2],
+  };
 }
 function read(n: number) {
   const buf = Buffer.alloc(n);
@@ -173,10 +199,21 @@ export async function chromeHost(origin: string) {
       if (!secrets && manifest.description !== registration)
         return {
           error:
-            "Vault connection changed. Register this extension with kitpass chrome again.",
+            "Vault connection changed. Link this extension again in Kitpass desktop.",
           lock:
             input.action !== "vault.status" && input.action !== "vault.open",
         };
+      if (managed && input.action !== "vault.status") usePasskey(input.strong);
+      if (secrets || managed) {
+        if (input.action === "vault.account")
+          return {
+            account: account(passkey || input.strong === true, managed),
+          };
+        if (input.action === "vault.sign-in")
+          return await signIn(passkey || input.strong === true, (code) =>
+            send({ code }),
+          );
+      }
       if (input.action === "vault.status" && (secrets || managed))
         return { vault: managed, passkey, secrets };
       if (
@@ -236,7 +273,10 @@ export async function chromeHost(origin: string) {
       return { error: message(error) };
     }
   }
-  let payload = Buffer.from(JSON.stringify(await answer()));
+  send(await answer());
+}
+function send(response: object) {
+  let payload = Buffer.from(JSON.stringify(response));
   if (payload.length > replyLimit)
     payload = Buffer.from(
       JSON.stringify({

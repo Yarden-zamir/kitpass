@@ -18,6 +18,7 @@ use std::{
 include!("appearance.rs");
 include!("sharing.rs");
 include!("catalog.rs");
+include!("connection.rs");
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn kp_install();
@@ -40,7 +41,7 @@ fn copy_secret(value: String, _cx: &mut App) -> String {
 const IDLE: Duration = Duration::from_secs(300);
 
 // The companion executable receives secrets only on anonymous pipes.
-fn invoke(request: Value) -> Option<Value> {
+fn companion() -> Option<PathBuf> {
     let path = if cfg!(debug_assertions) {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist/kitpass")
     } else {
@@ -59,7 +60,10 @@ fn invoke(request: Value) -> Option<Value> {
     let path = std::env::var_os("KITPASS_TEST_CLI")
         .map(PathBuf::from)
         .unwrap_or(path);
-    let mut child = Command::new(path)
+    Some(path)
+}
+fn invoke(request: Value) -> Option<Value> {
+    let mut child = Command::new(companion()?)
         .arg("--desktop")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -77,6 +81,8 @@ fn invoke(request: Value) -> Option<Value> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
+    NewVault,
+    ChromeLink,
     Secrets,
     Connect,
     VaultPicker,
@@ -106,6 +112,8 @@ struct Kitpass {
     appearance: Appearance,
     palette: Palette,
     screen: Screen,
+    login: Option<LoginAttempt>,
+    account: Value,
     preview_site: bool,
     require_passkey: bool,
     vaults: Vec<Value>,
@@ -161,6 +169,8 @@ impl Kitpass {
             appearance,
             palette,
             screen: Connecting,
+            login: None,
+            account: Value::Null,
             preview_site: false,
             require_passkey: false,
             vaults: Vec::new(),
@@ -225,7 +235,9 @@ impl Kitpass {
                                 return;
                             }
                         }
-                        view.expire(w, cx);
+                        if !view.expire(w, cx) {
+                            view.poll_login(w, cx)
+                        }
                     })
                     .is_err()
                 {
@@ -263,7 +275,7 @@ impl Kitpass {
         )
     }
     fn expire(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.activity.elapsed() >= IDLE {
+        if self.login.is_none() && self.activity.elapsed() >= IDLE {
             self.lock(w, cx);
             return true;
         }
@@ -274,6 +286,8 @@ impl Kitpass {
         unsafe {
             kp_clear()
         }
+        self.login = None;
+        self.account = Value::Null;
         self.generation += 1;
         self.session = Value::Null;
         self.selected.clear();
@@ -330,7 +344,7 @@ impl Kitpass {
         self.notice.clear();
         self.confirm = false;
         self.screen = next;
-        if !matches!(next, Share | Shared | Secrets) {
+        if !matches!(next, Share | Shared | Secrets | ChromeLink | NewVault) {
             self.directory = Value::Null;
             self.share_title.clear()
         }
@@ -342,6 +356,8 @@ impl Kitpass {
             self.preview = Value::Null
         }
         let names: &[&str] = match next {
+            NewVault => &["Vault name"],
+            ChromeLink => &["Extension link ID"],
             VaultPicker => &["Search vaults or Rooms"],
             Secrets => &["Search secrets"],
             Share => &["Find a member"],
@@ -375,7 +391,11 @@ impl Kitpass {
             .unwrap_or_default()
     }
     fn call(&mut self, action: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if action == "account" {
+            self.account = Value::Null;
+        }
         let mut req = json!({"action":action,"version":self.session["version"],"key":self.session["key"],"id":self.selected});
+        req["strong"] = (self.account["strong"] == true).into();
         if matches!(
             action,
             "unlock" | "create" | "rotate" | "recover" | "restore" | "link"
@@ -394,8 +414,11 @@ impl Kitpass {
                 .into();
         }
         if matches!(action, "catalog" | "secret" | "wire-request") {
-            req["strong"] =
-                (self.require_passkey || self.proof || self.directory["strong"] == true).into();
+            req["strong"] = (self.account["strong"] == true
+                || self.require_passkey
+                || self.proof
+                || self.directory["strong"] == true)
+                .into();
             if self.screen == Secrets {
                 if !(action == "catalog" && self.proof && self.directory["strong"] != true) {
                     req["scope"] = self.directory["scope"].clone();
@@ -408,13 +431,23 @@ impl Kitpass {
                 }
             }
         }
+        if action == "account" {
+            req["strong"] = (self.require_passkey || self.proof).into();
+        }
+        if action == "chrome-link" {
+            req["strong"] = self.proof.into();
+            req["id"] = self.read("Extension link ID", cx).trim().into();
+        }
         req["stamp"] = self.stamp.clone().into();
         if action == "done" {
             req["pending"] = self.session["pending"].clone();
         }
         req["previewSite"] = self.preview_site.into();
         req["route"] = self.route.clone().into();
-        if matches!(action, "connect" | "vaults") {
+        if matches!(action, "connect" | "vaults" | "rooms" | "create-vault") {
+            if action == "create-vault" {
+                req["id"] = self.read("Vault name", cx).into();
+            }
             req["choice"] = self.selected.clone().into();
             req["strong"] = self.proof.into();
         }
@@ -461,6 +494,7 @@ impl Kitpass {
         }
         if answer["error"].is_string() {
             if answer["lock"] == true {
+                self.account = Value::Null;
                 self.generation += 1;
                 #[cfg(target_os = "macos")]
                 unsafe {
@@ -477,7 +511,20 @@ impl Kitpass {
         if answer["stamp"].is_string() {
             self.stamp = text(&answer["stamp"]);
         }
-        if answer["catalog"].is_object() {
+        if answer["rooms"].is_array() {
+            self.directory = answer;
+            self.selected.clear();
+            let strong = self.proof;
+            self.show(NewVault, w, cx);
+            self.proof = strong;
+        } else if answer["chrome"].is_object() {
+            self.directory = answer["chrome"].take();
+            self.directory["vault"] = answer["vault"].take();
+            self.show(ChromeLink, w, cx);
+        } else if answer["account"].is_object() {
+            self.account = answer["account"].take();
+            self.proof = self.account["strong"] == true;
+        } else if answer["catalog"].is_object() {
             self.directory = answer["catalog"].take();
             if self.screen != Secrets {
                 self.show(Secrets, w, cx);
@@ -489,8 +536,15 @@ impl Kitpass {
                 self.proof = proof;
             }
             self.vaults = cards.clone();
+            if answer["created"].is_string() {
+                self.notice = format!(
+                    "Created {}. Review access before you connect.",
+                    text(&answer["created"])
+                );
+            }
         } else if answer["choose"] == true {
             self.show(Connect, w, cx);
+            self.call("account", w, cx);
         } else if answer["connected"] == true {
             self.selected.clear();
             self.preview_site = false;
@@ -517,6 +571,9 @@ impl Kitpass {
                 w,
                 cx,
             );
+            if self.screen == Kitshn {
+                self.call("account", w, cx);
+            }
         } else if let Some(device) = answer["restoreDevice"].as_bool() {
             self.show(if device { RestoreDevice } else { Restore }, w, cx);
         } else if answer["directory"].is_object() {
@@ -626,6 +683,12 @@ impl Kitpass {
             }
             "vault" => self.show(Logins, w, cx),
             "stars" => self.show(Favorites, w, cx),
+            "account" | "check-passkey" => {
+                self.proof = self.require_passkey
+                    || self.account["strong"] == true
+                    || action == "check-passkey";
+                self.call("account", w, cx)
+            }
             "catalog-passkey" => {
                 self.proof = true;
                 self.call("catalog", w, cx)
@@ -635,8 +698,46 @@ impl Kitpass {
                 self.show(Connecting, w, cx);
                 self.call("status", w, cx)
             }
-            "settings" => self.show(Connect, w, cx),
-            "back-connect" => self.show(Connect, w, cx),
+            "back-chrome" => {
+                self.show(
+                    if self.route.starts_with("Kitshn vault") {
+                        Kitshn
+                    } else {
+                        Connect
+                    },
+                    w,
+                    cx,
+                );
+                self.perform("account", w, cx);
+            }
+            "settings" | "back-connect" => {
+                let strong = self.require_passkey || self.proof;
+                self.show(Connect, w, cx);
+                self.proof = strong;
+                self.call("account", w, cx)
+            }
+            "sign-in" | "passkey-login" => {
+                let strong = action == "passkey-login" || self.require_passkey;
+                self.session = Value::Null;
+                self.selected.clear();
+                self.file.clear();
+                self.account = Value::Null;
+                self.show(
+                    if self.route.starts_with("Kitshn vault") && self.screen != Connect {
+                        Kitshn
+                    } else {
+                        Connect
+                    },
+                    w,
+                    cx,
+                );
+                self.login = LoginAttempt::start(strong);
+                self.busy = self.login.is_some();
+                if !self.busy {
+                    self.notice = "Could not start Kitpass. Check the installation.".into();
+                }
+                cx.notify();
+            }
             "vaults" => {
                 self.vaults.clear();
                 self.call("vaults", w, cx)
@@ -741,30 +842,9 @@ impl Kitpass {
     fn form(&self, cx: &Context<Self>) -> Div {
         let card = || self.palette.card().w(px(470.)).gap_4();
         match self.screen {
-            Connect => {
-                let proof = self
-                    .palette
-                    .button(
-                        "proof",
-                        "Use Kitshn passkey session",
-                        "Use a passkey login for Kitshn operations.",
-                        if self.proof { Tone::On } else { Tone::Default },
-                        cx,
-                    )
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if !v.busy {
-                            v.proof = !v.proof;
-                            cx.notify();
-                        }
-                    }));
-                let intro = "Use your signed-in account to browse secrets across cards or open a vault for saved logins.";
-                return card()
-                    .child(title("Welcome to Kitpass"))
-                    .child(self.palette.muted(intro))
-                    .child(self.button("catalog", "Browse Kitshn secrets", true, cx))
-                    .child(self.button("vaults", "Choose a login vault", false, cx))
-                    .child(proof);
-            }
+            Connect | Kitshn => return self.connection_panel(cx),
+            ChromeLink => return self.chrome_panel(cx),
+            NewVault => return self.new_vault_panel(cx),
             VaultPicker => {
                 let p = self.palette;
                 let mut panel = card()
@@ -786,6 +866,7 @@ impl Kitpass {
                             .border(p.width())
                             .h(px(44.)),
                     );
+                panel = panel.child(self.button("rooms", "New login vault", false, cx));
                 let query = self.read("Search vaults or Rooms", cx).to_lowercase();
                 let mut last = None;
                 for (i, card) in self.vaults.iter().enumerate() {
@@ -848,32 +929,18 @@ impl Kitpass {
                 }
                 if last.is_none() && !self.busy {
                     if self.vaults.is_empty() {
-                        panel=panel.child(title("No login vaults available"))
-                            .child(p.muted("You can still browse secrets. To save logins, choose a private Kitshn vault with previews and offline caching off."))
-                            .child(self.button("catalog","Browse Kitshn secrets",true,cx));
+                        panel = panel
+                            .child(title("No login vaults available"))
+                            .child(p.muted(
+                                "Create a vault in a Room you control, or browse existing secrets.",
+                            ))
+                            .child(self.button("catalog", "Browse Kitshn secrets", true, cx));
                     } else {
                         panel = panel.child(p.muted("No matching vaults. Try a different name."));
                     }
                 }
                 return panel.child(self.button("vaults", "Refresh", false, cx));
             }
-            Kitshn => return card()
-                .child(title("Welcome back"))
-                .child(self.palette.muted(if self.require_passkey {
-                    "Use your Kitshn passkey session. To renew it, run kitshn login --passkey."
-                } else {
-                    "Use your signed-in Kitshn account. Your Wires control access to each login."
-                }))
-                .child(self.button(
-                    "unlock",
-                    if self.require_passkey {
-                        "Use Kitshn passkey"
-                    } else {
-                        "Continue with Kitshn"
-                    },
-                    true,
-                    cx,
-                )),
             Connecting => {
                 let panel = card()
                     .child(title("Kitshn"))
@@ -885,7 +952,19 @@ impl Kitpass {
                 return if self.busy {
                     panel
                 } else {
-                    panel.child(self.button("retry", "Try again", true, cx))
+                    panel
+                        .child(self.button("retry", "Try again", true, cx))
+                        .when(
+                            std::env::var_os("KITPASS_URL").is_none() && !self.preview_site,
+                            |panel| {
+                                panel.child(self.button(
+                                    "passkey-login",
+                                    "Sign in with a passkey",
+                                    false,
+                                    cx,
+                                ))
+                            },
+                        )
                 };
             }
             Setup | Device => {
@@ -1222,7 +1301,10 @@ impl Render for Kitpass {
         } else {
             sidebar = sidebar
                 .when(
-                    self.screen == Connect
+                    cfg!(debug_assertions)
+                        && !BACKGROUND_TEST
+                        && self.login.is_none()
+                        && self.screen == Connect
                         && self.route.is_empty()
                         && std::env::var_os("KITPASS_URL").is_none()
                         && !Appearance::path()
@@ -1234,15 +1316,23 @@ impl Render for Kitpass {
                     |s| s.child(p.muted(self.route.clone()).truncate()),
                 )
                 .when(
-                    matches!(self.screen, Kitshn | Device | Unlock | Setup),
+                    self.login.is_none() && matches!(self.screen, Connect | Kitshn),
+                    |s| s.child(self.button("chrome-status", "Link Chrome", false, cx)),
+                )
+                .when(
+                    self.login.is_none() && matches!(self.screen, Kitshn | Device | Unlock | Setup),
                     |s| s.child(self.button("catalog", "Kitshn secrets", false, cx)),
                 )
-                .when(matches!(self.screen, Secrets | VaultPicker), |s| {
-                    s.child(self.button("lock", "Lock", false, cx))
-                })
+                .when(
+                    matches!(self.screen, Secrets | VaultPicker | NewVault),
+                    |s| s.child(self.button("lock", "Lock", false, cx)),
+                )
                 .when(
                     !self.busy
-                        && !matches!(self.screen, Connect | Secrets | VaultPicker)
+                        && !matches!(
+                            self.screen,
+                            Connect | Secrets | VaultPicker | ChromeLink | NewVault
+                        )
                         && self.session.is_null()
                         && std::env::var_os("KITPASS_VAULT").is_none()
                         && std::env::var_os("KITPASS_CARD").is_none()
@@ -1340,7 +1430,8 @@ impl Render for Kitpass {
             body = body.items_center().justify_center()
         }
         body = body.child(content);
-        if self.screen != Secrets && (self.busy || !self.notice.is_empty()) {
+        if self.login.is_none() && self.screen != Secrets && (self.busy || !self.notice.is_empty())
+        {
             body = body.child(
                 p.surface()
                     .px_3()
