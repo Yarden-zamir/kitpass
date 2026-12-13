@@ -10,7 +10,7 @@ import {
   type Login,
 } from "./model";
 import { managed, op, passkey } from "./native";
-import { context, keyPattern, readers, privateStore } from "./sharing";
+import { context, keyPattern, readers, grantsLogin } from "./sharing";
 import { backup, createDevice, unlock, managedBackupLimit } from "./vault";
 
 const restoreKey = "KITPASS_RESTORE";
@@ -23,10 +23,6 @@ const digest = (data: unknown) =>
 function authority() {
   check(managed, "Connect a Kitshn vault with kitpass connect VAULT_ID.");
   const { map, card, wires } = context();
-  check(
-    map.pauseMode === "off",
-    "Kitshn is paused. Try again after access resumes.",
-  );
   const owner = card.grants.some(
     (g) =>
       g.leafId === map.viewer.memberId &&
@@ -40,34 +36,28 @@ function authority() {
     owner ||
       card.grants.some(
         (g) =>
-          g.leafId === map.viewer.memberId &&
-          g.level === "control" &&
-          (g.endsAt === null || g.endsAt > Date.now()) &&
-          g.ops?.some(
-            (o) =>
-              o.startsWith("secrets.read.") && keyPattern.test(o.slice(13)),
-          ),
+          g.leafId === map.viewer.memberId && g.ops !== null && grantsLogin(g),
       ),
     "Check the vault grant and your Kitshn passkey session.",
   );
-  if (owner) {
-    check(
-      privateStore(card),
-      "Choose a private Kitshn vault with previews and offline caching off.",
-    );
-  }
   const scope = digest([
     process.env.KITSHN_SERVER,
+    map.zone,
     card.id,
     map.viewer.memberId,
     passkey,
     owner,
     readers(card),
+    card.grants.filter((g) => g.leafId === map.viewer.memberId),
   ]);
   return {
     scope,
     owner,
-    granted: new Set([...wires, ...card.grants].flatMap((g) => g.ops ?? [])),
+    granted: new Set(
+      [...wires, ...card.grants]
+        .filter((g) => g.endsAt === null || g.endsAt > Date.now())
+        .flatMap((g) => g.ops ?? []),
+    ),
     name: card.name,
     member: map.viewer.memberId,
     readers: readers(card).map((g) => g.name),
@@ -115,10 +105,18 @@ export function snapshot() {
     }
   }
   const items = ids.map((id) => {
-    const data = JSON.parse(values[id]);
-    const extra = values[privateKey(id)];
-    const flags = extra ? JSON.parse(extra) : { note: "", favorite: false };
-    return login({ ...data, id, note: flags.note, favorite: flags.favorite });
+    try {
+      const data = JSON.parse(values[id]);
+      const extra = values[privateKey(id)];
+      const flags = extra ? JSON.parse(extra) : { note: "", favorite: false };
+      return login({ ...data, id, note: flags.note, favorite: flags.favorite });
+    } catch {
+      throw new Problem(
+        "Invalid login or private fields for " +
+          id +
+          ". Check this key in Kitshn.",
+      );
+    }
   });
   validate(items);
   return {
@@ -208,8 +206,8 @@ function writeLogins(before: Snapshot, next: Login[]) {
   }
   for (const { id } of old.values()) {
     changedAccount.add(id);
-    writes.push({ key: id });
     if (before.keys.has(privateKey(id))) writes.push({ key: privateKey(id) });
+    writes.push({ key: id });
   }
   check(
     writes.every((w) => !w.value || w.value.length <= 32768),
@@ -257,11 +255,16 @@ export function imported(state: Snapshot, items: Login[]) {
   const ids = new Set(state.items.map((e) => e.id));
   return items.map((e) => (ids.has(e.id) ? e : { ...e, id: loginId() }));
 }
-export async function exportManaged(state: Snapshot) {
+export async function exportManaged(state: Snapshot, replyLimit?: number) {
   check(state.owner, "Only the vault owner can back up logins.");
   check(!state.restore, "Finish the interrupted restore first.");
   const { vault, code } = await createDevice(state.items, managedBackupLimit);
   check(vault.box.format === 2, "Cannot create backup.");
+  if (replyLimit)
+    check(
+      Buffer.byteLength(JSON.stringify({ box: vault.box })) <= replyLimit,
+      "This snapshot exceeds Chrome’s 1 MiB limit. Save it with Kitpass desktop.",
+    );
   const key = backupKey(vault.box.id);
   current(state.stamp);
   set(key, code);
@@ -270,6 +273,17 @@ export async function exportManaged(state: Snapshot) {
     "Backup key unconfirmed. Check Kitshn Activity.",
   );
   return vault.box;
+}
+export function stopRestore(state: Snapshot) {
+  check(state.owner && state.restore, "No interrupted restore.");
+  current(state.stamp);
+  remove(restoreKey);
+  const saved = snapshot();
+  check(
+    !saved.restore && saved.scope === state.scope,
+    "Reopen the vault and verify restore status.",
+  );
+  return saved;
 }
 export async function restoreManaged(state: Snapshot, text: string) {
   check(
@@ -288,7 +302,15 @@ export async function restoreManaged(state: Snapshot, text: string) {
   // One random nonce per restore keeps new IDs stable across retries without reviving old grants.
   const marker =
     state.restore ?? JSON.stringify({ id: box.id, nonce: crypto.randomUUID() });
-  const { id, nonce } = JSON.parse(marker);
+  let progress;
+  try {
+    progress = JSON.parse(marker);
+  } catch {
+    throw new Problem(
+      "Damaged restore progress. Stop this restore and review the saved logins.",
+    );
+  }
+  const { id, nonce } = progress ?? {};
   check(
     id === box.id && typeof nonce === "string" && nonce.length === 36,
     "Resume the interrupted restore with the same backup.",

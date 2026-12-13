@@ -1,5 +1,5 @@
 import { check, login, Problem, message, type Login } from "./model";
-import { op, shares, managed } from "./native";
+import { op, shares, managed, passkey } from "./native";
 
 export const keyPattern = /^KITPASS_[A-F0-9]{32}$/;
 const minutes = { "15m": 15, "1h": 60, "24h": 1440 };
@@ -70,6 +70,7 @@ type Ask = {
   expiresAt: number;
 };
 type MapState = {
+  zone: string | null;
   pauseMode: string;
   rooms: { id: string; name: string }[];
   cards: Card[];
@@ -78,6 +79,20 @@ type MapState = {
   myAsks: Ask[];
   asksToAnswer: Ask[];
 };
+const live = (g: { endsAt: number | null }) =>
+  g.endsAt === null || g.endsAt > Date.now();
+const broad = (g: Effective) =>
+  !g.ops || g.ops.some((o) => ["*", "secrets.*", "secrets.read.*"].includes(o));
+export function grantsLogin(g: Effective) {
+  return (
+    g.level === "control" &&
+    live(g) &&
+    (broad(g) ||
+      g.ops?.some(
+        (o) => o.startsWith("secrets.read.") && keyPattern.test(o.slice(13)),
+      ))
+  );
+}
 export function vaults(strong?: boolean) {
   const map = op("state.read", {}, strong) as MapState;
   return map.cards
@@ -85,13 +100,8 @@ export function vaults(strong?: boolean) {
       card.grants.some(
         (g) =>
           g.leafId === map.viewer.memberId &&
-          g.level === "control" &&
-          (g.endsAt === null || g.endsAt > Date.now()) &&
-          ((g.ops === null && g.asks === null && privateStore(card)) ||
-            g.ops?.some(
-              (op) =>
-                op.startsWith("secrets.read.") && keyPattern.test(op.slice(13)),
-            )),
+          grantsLogin(g) &&
+          (!broad(g) || privateStore(card)),
       ),
     )
     .map((card) => ({
@@ -105,6 +115,26 @@ export function context() {
   const map = op("state.read", {}) as MapState;
   const card = map.cards.find((c) => c.id === shares);
   check(card, "The shared vault is unavailable.");
+  if (managed) {
+    check(
+      map.pauseMode === "off",
+      "Kitshn is paused. Try again after access resumes.",
+    );
+    if (
+      card.grants.some(
+        (g) =>
+          g.leafId === map.viewer.memberId &&
+          g.ops === null &&
+          g.level === "control" &&
+          !g.asks &&
+          live(g),
+      )
+    )
+      check(
+        privateStore(card),
+        "Use a dedicated private vault. Check capabilities, grants, previews and offline caching.",
+      );
+  }
   const wires = card.wires.filter(
     (w) =>
       w.targetKind === "card" &&
@@ -131,28 +161,50 @@ export function privateStore(card: Card) {
       ([key, meta]) => key.startsWith("KITPASS_") && meta.allowInPreviews,
     ) &&
     !config.offlineCacheTtl &&
-    !card.capabilities.workload &&
-    !card.publicView &&
-    !readers(card).some((g) => g.verifier === "everyone")
+    (!managed
+      ? !card.capabilities.workload
+      : Object.keys(card.capabilities).every((key) => key === "values_meta")) &&
+    !card.grants.some(
+      (g) =>
+        live(g) &&
+        g.level === "control" &&
+        (g.verifier === "everyone" ||
+          g.leafId === "everyone" ||
+          g.ops?.some(
+            (o) =>
+              (o.startsWith("secrets.read.KITPASS_") &&
+                !keyPattern.test(o.slice(13))) ||
+              (!broad(g) &&
+                [
+                  "secrets.set",
+                  "secrets.delete",
+                  "card.*",
+                  "card.set_capability",
+                  "card.move",
+                  "wire.*",
+                  "wire.set",
+                ].includes(o)),
+          )),
+    ) &&
+    !card.publicView
   );
 }
 export function readers(card: Card) {
   return card.grants.filter(
-    (g) =>
-      g.level === "control" &&
-      (!g.ops ||
-        g.ops.some((o) => ["*", "secrets.*", "secrets.read.*"].includes(o))),
+    (g) => live(g) && g.level === "control" && broad(g),
   );
 }
 function fingerprint({ card, map }: ReturnType<typeof context>) {
   return new Bun.CryptoHasher("sha256")
     .update(
       JSON.stringify([
+        map.zone,
         card.id,
         card.name,
         card.roomId,
-        card.capabilities.values_meta,
-        readers(card),
+        card.capabilities,
+        card.grants.filter(live),
+        map.viewer.memberId,
         map.members,
         map.pauseMode,
       ]),
@@ -176,12 +228,19 @@ export function directory() {
       .map((o) => o.slice(13))
       .filter((key) => keyPattern.test(key)),
   );
-  let keys: { key: string; secret: boolean }[] = [];
-  try {
-    keys = op("secrets.list", { cardId: shares }).keys;
-  } catch (error) {
-    if (!restricted.size) throw error;
-  }
+  const mine = card.grants.filter(
+    (g) => g.leafId === map.viewer.memberId && g.level === "control" && live(g),
+  );
+  const canList = mine.some(
+    (g) =>
+      !g.asks &&
+      (!g.needsPasskey || passkey) &&
+      (broad(g) || g.ops?.includes("secrets.list") || grantsLogin(g)),
+  );
+  const keys: { key: string; secret: boolean }[] =
+    restricted.size && !canList
+      ? []
+      : op("secrets.list", { cardId: shares }).keys;
   for (const key of keys) restricted.delete(key.key);
   for (const key of restricted) keys.push({ key, secret: true });
   const members = map.members
@@ -208,6 +267,25 @@ export function directory() {
         : "";
       return {
         key,
+        oneShot: mine.some(
+          (g) => g.asks && (broad(g) || g.ops?.includes("secrets.read." + key)),
+        ),
+        otherAccess: card.grants
+          .filter(
+            (g) =>
+              live(g) &&
+              g.ops?.includes("secrets.read." + key) &&
+              !wires.some((w) => w.id === g.wireId),
+          )
+          .map(
+            (g) =>
+              g.name +
+              " via " +
+              g.on +
+              " · " +
+              timed(g.endsAt) +
+              " · Manage in Kitshn",
+          ),
         label: meta?.description || key.slice(-8),
         state: restricted.has(key)
           ? "Check access to request approval or use a passkey"
@@ -278,7 +356,7 @@ export function share(entry: Login, grant: Grant) {
   );
   check(
     privateStore(card),
-    "Use a private Kitshn vault with previews and offline caching off.",
+    "Check the private vault’s capabilities, access, previews and offline cache.",
   );
   const people = new Map(map.members.map((m) => [m.id, m]));
   function audience(id: string, path = new Set<string>()): boolean {
@@ -296,7 +374,7 @@ export function share(entry: Login, grant: Grant) {
   }
   check(
     audience(grant.who) && (!grant.approver || audience(grant.approver)),
-    "Choose a named Member. Passkey access needs a person.",
+    "Choose a visible Member. Kitpass must see every person in a group. Passkeys need a person.",
   );
   check(
     Object.hasOwn(minutes, grant.duration) &&
@@ -329,6 +407,7 @@ export function share(entry: Login, grant: Grant) {
         g.leafId === map.viewer.memberId &&
         g.level === "control" &&
         g.ops === null &&
+        (!g.needsPasskey || passkey) &&
         g.asks === null &&
         (g.endsAt === null || g.endsAt > Date.now()),
     ),
@@ -390,6 +469,7 @@ export function share(entry: Login, grant: Grant) {
 }
 export function shared(key: string) {
   check(shares && keyPattern.test(key), "Choose a shared Kitpass key.");
+  if (managed) context();
   const { value } = op("secrets.read", { cardId: shares, key });
   const row = JSON.parse(value);
   return login({ ...row, id: key, favorite: false, note: "" });

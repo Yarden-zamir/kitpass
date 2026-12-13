@@ -3,7 +3,14 @@ import { useState } from "react";
 import { Button } from "./appearance";
 import { check, login, message, Problem, type Login } from "./model";
 import { access, type Target } from "./browser";
-type Row = { key: string; label: string; state: string; conditions: string[] };
+type Row = {
+  oneShot: boolean;
+  otherAccess: string[];
+  key: string;
+  label: string;
+  state: string;
+  conditions: string[];
+};
 async function native(action: "list" | "read", stamp?: string, key?: string) {
   let result;
   try {
@@ -38,16 +45,20 @@ export function SharedView({ page, stamp }: { page?: Target; stamp?: string }) {
       B(false);
     }
   }
-  async function useLogin(key: string, action: "preview" | "fill" | "copy") {
+  async function useLogin(
+    { key, oneShot }: Row,
+    action: "preview" | "fill" | "copy",
+  ) {
     const item = login((await native("read", stamp, key)).item);
     active();
     check(item.id === key, "Refresh shared logins.");
     const { id, name, origin, username } = item;
     if (action === "preview") return P({ id, name, origin, username });
     check(
-      preview?.id === id &&
-        preview.username === username &&
-        preview.origin === origin,
+      oneShot ||
+        (preview?.id === id &&
+          preview.username === username &&
+          preview.origin === origin),
       "The shared login changed. Review it again.",
     );
     if (action === "fill") {
@@ -90,32 +101,44 @@ export function SharedView({ page, stamp }: { page?: Target; stamp?: string }) {
           {!list.entries.length && <p>No shared logins.</p>}
           {list.entries.map((row) => (
             <div key={row.key}>
-              <Button
-                tip="Check access and show the website and username."
-                onClick={() => run(() => useLogin(row.key, "preview"))}
-              >
-                {row.label}
-              </Button>
+              {row.oneShot ? (
+                <p>
+                  {row.label} · Copy or fill directly. One approval can cover a
+                  single read.
+                </p>
+              ) : (
+                <Button
+                  tip="Check access and show the website and username."
+                  onClick={() => run(() => useLogin(row, "preview"))}
+                >
+                  {row.label}
+                </Button>
+              )}
               <small>
-                {[row.state, ...row.conditions].filter(Boolean).join(" · ")}
+                {[row.state, ...row.conditions, ...row.otherAccess]
+                  .filter(Boolean)
+                  .join(" · ")}
               </small>
-              {preview?.id === row.key && (
+              {(row.oneShot || preview?.id === row.key) && (
                 <>
-                  <p>
-                    {preview.name} · {preview.origin} · {preview.username}
-                  </p>
+                  {preview?.id === row.key && (
+                    <p>
+                      {preview.name} · {preview.origin} · {preview.username}
+                    </p>
+                  )}
                   <div className="actions">
-                    {page?.origin === preview.origin && (
-                      <Button
-                        tip="Fill this shared login."
-                        onClick={() => run(() => useLogin(row.key, "fill"))}
-                      >
-                        Fill
-                      </Button>
-                    )}
+                    {page &&
+                      (row.oneShot || page.origin === preview?.origin) && (
+                        <Button
+                          tip="Fill this shared login."
+                          onClick={() => run(() => useLogin(row, "fill"))}
+                        >
+                          Fill
+                        </Button>
+                      )}
                     <Button
                       tip="Read this shared password from Kitshn now."
-                      onClick={() => run(() => useLogin(row.key, "copy"))}
+                      onClick={() => run(() => useLogin(row, "copy"))}
                     >
                       Copy password
                     </Button>

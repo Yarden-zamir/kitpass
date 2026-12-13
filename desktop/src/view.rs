@@ -650,6 +650,7 @@ impl Kitpass {
             "vault" => "Show all saved logins.",
             "stars" => "Show your favorite logins.",
             "pick" => "Preview logins from a CSV file.",
+            "stop-restore" => "Stop this restore. Keep all logins already written.",
             "backup" => "Save an encrypted copy of this vault.",
             "change" => "Replace the master password and recovery key.",
             "lock" => "Lock your vault.",
@@ -1091,6 +1092,10 @@ impl Render for Kitpass {
                     false,
                     cx,
                 ));
+            }
+            if self.session["restoring"] == true {
+                sidebar =
+                    sidebar.child(self.button("stop-restore", "Keep restored logins", false, cx));
             }
             if self.sharing {
                 sidebar =

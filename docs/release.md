@@ -1,6 +1,6 @@
 # Kitpass 0.3 release checks
 
-**Use sample logins only.** Independent source reviews covered the site and managed designs. The managed review found gaps in desktop and Chrome lock behavior, large backups, restore retries and preview overrides. Focused tests cover the fixes. Live policy checks and an independent audit remain open.
+**Use sample logins only.** Independent source reviews covered the site and managed designs. The managed review found gaps in desktop and Chrome lock behavior, large backups, restore retries and preview overrides. A second design review found additional problems with one-time approvals, access checks and partial writes. Local tests cover a single approved read, missing fingerprints, deployment changes, preview and capability restrictions, interrupted saves, oversized Chrome backups and restore cancellation. Live policy checks and an independent audit remain open.
 
 ## Local evidence
 
@@ -28,7 +28,7 @@ The build uses ad hoc signatures for local integrity. Anyone can produce one. Th
 1. Audit the final code and dependencies. Review browser key storage, native messaging permissions, recovery and account transitions. Resolve the personal namespace race with Kitshn or exclude that mode from release.
 2. Use a separate authorized Kitshn test installation. Create a dedicated vault card with previews and offline caching off. Keep the optional site private. Confirm the exact audience, Room inheritance, passkey policy and Pause behavior. Match the site and extension build settings.
 3. Build the [site recipe](../kitshn.recipe.ts) from a clean checkout. Run `kitshn check` and `kitshn try --no-build --check --port 18787` after the build. Verify only the web assets enter the site. Keep credentials out of build inputs.
-4. Test separate owner, recipient and approver accounts. Check visibility before approval, one-shot access, independent grants, expiry, revocation and rotation. Verify Activity after an interrupted share. Verify that a removed Member cannot read again.
+4. Test separate non-admin controller, recipient and approver accounts. Include hidden group members, inherited Room Wires and grants with several operations. Check visibility before approval, one-shot access, independent grants, expiry, revocation and rotation. Verify Activity after an interrupted share. Verify that a removed Member cannot read again.
 5. Test Keychain access and changes in signing identity on a disposable Mac account. Restore a managed backup on the original card. Verify a second restore creates new login IDs. Test the independent site backup in a second profile. Verify the old key fails, then link with the new key.
 6. Sign the nested CLI and desktop app with the intended Developer ID. Review entitlements and hardened runtime compatibility. Notarize and staple the app. Check Gatekeeper on a clean Mac. Require a pinned publisher identity and authenticated version metadata before any automatic update.
 7. Test a stable Chrome extension ID and native host registration across updates. Recheck the exact site origin and every permission. Keep the previous build and its matching encrypted backup for rollback.

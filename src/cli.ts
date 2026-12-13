@@ -6,6 +6,7 @@ import {
   loginId,
   exportManaged,
   restoreManaged,
+  stopRestore,
   current as checkCurrent,
 } from "./managed";
 import { update } from "./kitshn";
@@ -56,6 +57,7 @@ const help = `Kitpass · encrypted logins for Kitshn
   kitpass connect VAULT_ID [--passkey]  Use a private Kitshn vault
   kitpass connect-site CARD [SHARES] [--passkey]  Use independent encryption
   kitpass restore FILE          Restore a Kitshn backup to its empty vault
+  kitpass stop-restore          Stop an interrupted restore and keep saved entries
   kitpass request ID            Show an Ask and its Kitshn review page
   kitpass test KEY              Start the key’s configured test Action
   kitpass rotate KEY            Start the key’s configured rotation Action
@@ -201,6 +203,10 @@ async function main() {
       removeShared(arg);
     }
     return console.log("Done. Other grants and copies can remain.");
+  }
+  if (cmd === "stop-restore" && managed && !arg) {
+    stopRestore(snapshot());
+    return console.log("Restore stopped. Already restored logins remain.");
   }
   const required = [
     "share",
@@ -397,7 +403,11 @@ async function manage(
       )) === "share",
       "Cancelled.",
     );
-    if (stamp) checkCurrent(stamp);
+    if (stamp)
+      check(
+        !checkCurrent(stamp).restore,
+        "Finish the interrupted restore before sharing.",
+      );
     return console.log(
       JSON.stringify(
         share(current!, {

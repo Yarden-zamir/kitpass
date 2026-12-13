@@ -7,6 +7,7 @@ import {
   imported,
   exportManaged,
   restoreManaged,
+  stopRestore,
   current,
 } from "./managed";
 import { readFile, stat, writeFile } from "node:fs/promises";
@@ -105,6 +106,9 @@ export async function desktop() {
         action === "unlock" ? snapshot() : current(input.stamp ?? "");
       checked = true;
       if (action === "unlock") return summary(state);
+      if (action === "stop-restore") return summary(stopRestore(state));
+      if (action === "share" || action === "recipients")
+        check(!state.restore, "Finish the interrupted restore before sharing.");
       if (action === "restore")
         return summary(await restoreManaged(state, await file()));
       if (action === "backup")

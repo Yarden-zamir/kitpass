@@ -9,6 +9,7 @@ import {
   imported,
   exportManaged,
   restoreManaged,
+  stopRestore,
   loginId,
 } from "./managed";
 import { login, preview, merge, fileLimit } from "./model";
@@ -24,6 +25,7 @@ import { join } from "node:path";
 import { check, message } from "./model";
 import { directory, shared } from "./sharing";
 
+const replyLimit = 1024 * 1024;
 const host = "com.kitshn.kitpass";
 const registration = managed
   ? "Kitpass vault · " + managed
@@ -93,8 +95,10 @@ async function vaultCommand(input: Command) {
   const item = state.items.find((i) => i.id === key);
   const rest = state.items.filter((i) => i !== item);
   switch (action) {
+    case "vault.stop-restore":
+      return summary(stopRestore(state));
     case "vault.backup":
-      return { box: await exportManaged(state) };
+      return { box: await exportManaged(state, replyLimit) };
     case "vault.restore":
       return summary(await restoreManaged(state, input.data));
     case "vault.preview":
@@ -182,7 +186,8 @@ export async function chromeHost(origin: string) {
           };
         }
       }
-      if (managed && input.stamp) {
+      if (managed) {
+        if (!input.stamp) return { error: "Unlock Kitpass first.", lock: true };
         try {
           current(input.stamp);
         } catch (error) {
@@ -193,14 +198,18 @@ export async function chromeHost(origin: string) {
         const { entries, name, wires } = directory();
         return {
           name,
-          entries: entries.map(({ key, label, state }) => ({
-            key,
-            label,
-            state,
-            conditions: wires
-              .filter((w) => w.key === key)
-              .map((w) => w.description),
-          })),
+          entries: entries.map(
+            ({ key, label, state, oneShot, otherAccess }) => ({
+              oneShot,
+              otherAccess,
+              key,
+              label,
+              state,
+              conditions: wires
+                .filter((w) => w.key === key)
+                .map((w) => w.description),
+            }),
+          ),
         };
       }
       check(
@@ -213,7 +222,7 @@ export async function chromeHost(origin: string) {
     }
   }
   let payload = Buffer.from(JSON.stringify(await answer()));
-  if (payload.length > 1024 * 1024)
+  if (payload.length > replyLimit)
     payload = Buffer.from(
       JSON.stringify({
         error:

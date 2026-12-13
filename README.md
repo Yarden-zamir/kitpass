@@ -14,7 +14,7 @@ npm run build
 npm run build:desktop
 ```
 
-Use a dedicated private Kitshn vault card in a restricted Room. Grant yourself full control. Set `values_meta.allowInPreviews` to false. Disable preview overrides, offline caching, public access and workloads. Kitpass uses an existing card. It never creates a card or changes Room access during setup.
+Use a dedicated private Kitshn vault card in a restricted Room. Grant yourself full control. Set `values_meta.allowInPreviews` to false. Use `values_meta` as the only capability. Disable preview overrides, offline caching and public access. Review all control grants, including grants to write or delete secrets. Kitpass uses an existing card. It never creates a card or changes Room access during setup.
 
 Open `dist/Kitpass.app` on macOS or start `dist/kitpass-desktop`. Choose **Find vaults**, select the card, then select **Save and connect**. Choose **Continue with Kitshn**. If your Kitshn session expired, use `kitshn login`. The CLI offers the same setup.
 
@@ -72,12 +72,14 @@ To share, use a Member with full control of a dedicated Kitshn vault card. Confi
 
 1. In the desktop app, select **Share** beside a saved login. Choose a Member, duration, optional approver and optional passkey requirement.
 2. Review the Room, card and existing access. Confirm **Share this login**. The Wire grants access to the saved login and future edits. Kitpass stores notes and favorites separately. A single-login Wire excludes them.
-3. Under **Shared logins**, refresh access to see direct Wires, expiry and requests. **Review in Kitshn** opens the Ask for the exact effects and any approval options. Kitpass also shows configured key expiry, test and rotation Actions.
+3. Under **Shared logins**, refresh access to see direct Wires, expiry and requests. **Review in Kitshn** opens the Ask for the exact effects and any approval options. Kitpass shows configured key expiry. On separate sharing cards in independent mode it also supports configured test and rotation Actions.
 4. **Revoke** removes one direct Wire. Other Wires can still grant access. Expiry and revocation never erase a copy someone saved. Rotate the website password when necessary.
 
 **The timer ends only the Wire you create.** An approver needs direct read access to the secret without another approval. Kitshn can let that approver create a broader or longer grant. For one-time access, select a one-shot approval in Kitshn and inspect the resulting Wires.
 
-If a shared key requires approval, select **Show account** to start the Ask. Kitpass can find restricted keys from your Kitshn grants even when the normal key list excludes them.
+If a login requires approval, select **Copy password** or **Fill** to start the Ask. After approval, repeat that action. Kitpass skips the preview so a single approval covers the read. Check the site before you choose **Fill**. Even a failed fill can consume the approval.
+
+Kitpass shows visible Members. A group requires visibility of all its members. If Kitshn hides part of a group, manage the Wire in Kitshn. Review inherited Room grants and Wires that cover several operations there too. Kitpass only revokes direct single-login Wires.
 
 Revoke login Wires before you delete the login or change the website or username. A password update reaches everyone who still has access. Use `kitpass share ID` and `kitpass revoke WIRE` in the CLI. In Chrome, use **Shared** to review, copy or fill a shared login. Create and revoke Wires from desktop or CLI.
 
@@ -101,7 +103,7 @@ Use the ID from `list` with `edit`, `get`, `favorite` or `remove`. Pipe the outp
 - Select a Chrome or Bitwarden login CSV up to 8 MiB. Use each column once. Use URL, username and password columns. Title and notes are optional. Kitpass keeps the website origin and discards paths and query parameters.
 - Review the preview. Kitpass keeps the first valid row per origin and exact username. It skips identical rows. Choose whether to update changed logins. Check invalid rows and remove the plaintext export after import.
 
-**Recovery.** To regain access, recover your Kitshn account and its grant. For deleted logins, use **Encrypted backup** before deletion. Restore the file to the original empty vault with **Restore backup** or `./dist/kitpass restore FILE`. Kitpass assigns fresh login IDs. If restore stops, reopen the vault and choose the same file to resume. Review Wires before you share again.
+**Recovery.** To regain access, recover your Kitshn account and its grant. Use **Encrypted backup** to save a snapshot before you delete logins. Restore the file to the original empty vault with **Restore backup** or `./dist/kitpass restore FILE`. Kitpass assigns fresh login IDs. If restore stops, reopen the vault and choose the same file to resume. To stop and keep the saved entries, use **Keep restored logins** or `kitpass stop-restore`. Review Wires before you share again.
 
 **Keep the original Kitshn card and its backup keys.** Each encrypted file needs its matching `KITPASS_BACKUP_…` secret. Loss of the card or key makes the file unusable. A backup does not provide independent recovery from loss of Kitshn.
 

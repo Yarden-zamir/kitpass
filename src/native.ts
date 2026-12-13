@@ -99,6 +99,12 @@ export function op(name: string, input: object, strong = passkey) {
   checkSettings();
   const path = (process.env.PATH ?? "")
     .split(delimiter)
+    .concat(
+      join(homedir(), ".local/bin"),
+      ...(process.platform === "darwin"
+        ? ["/opt/homebrew/bin", "/usr/local/bin"]
+        : []),
+    )
     .filter(isAbsolute)
     .join(delimiter);
   const executable =

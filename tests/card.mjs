@@ -24,6 +24,7 @@ let version = 0,
   now = Date.now(),
   deny = false,
   ask = false,
+  onceRead = false,
   stopPrivate = false,
   previewOverride = false,
   stopWire = false;
@@ -52,6 +53,7 @@ const store = {
 store.grants.push({ ...store.grants[0], leafId: "approver", name: "Approver" });
 const state = {
   viewer: { memberId: "member", name: "Member" },
+  zone: "vault.example.invalid",
   pauseMode: "off",
   rooms: [{ id: "room", name: "Personal" }],
   cards: [store],
@@ -71,7 +73,7 @@ const api = createServer(async (req, res) => {
   for await (const c of req) chunks.push(c);
   const body = JSON.parse(Buffer.concat(chunks));
   const op = req.url.split("/").at(-1);
-  calls.push({ path: req.url, op });
+  calls.push({ path: req.url, op, key: body.key });
   const send = (obj) =>
     res
       .writeHead(200, { "content-type": "application/json" })
@@ -136,8 +138,16 @@ const api = createServer(async (req, res) => {
   }
   if (op === "secrets.list" && state.viewer.memberId === "friend")
     return refuse();
-  if (op === "secrets.read" && state.viewer.memberId === "friend")
+  if (op === "secrets.read" && state.viewer.memberId === "friend") {
+    if (
+      onceRead &&
+      store.wires.some((w) => w.ops.includes("secrets.read." + body.key))
+    ) {
+      onceRead = false;
+      return ok({ value: secrets.get(body.key) });
+    }
     return send({ ok: false, askId: "test-ask" });
+  }
   if (op === "secrets.list")
     return ok({
       keys: Array.from(secrets.keys(), (key) => ({
@@ -261,6 +271,49 @@ try {
     assert(secrets.has(id));
     assert.equal(secrets.size, 2);
     assert.equal(await cli(["get", id]), "synthetic-login-value");
+    for (const capability of [
+      "actions",
+      "proxy",
+      "data",
+      "hooks",
+      "expose",
+      "workload",
+      "place",
+    ]) {
+      store.capabilities[capability] = {};
+      assert.match(await cli(["list"], [], true), /capabilities/);
+      delete store.capabilities[capability];
+    }
+    for (const op of [
+      "secrets.set",
+      "secrets.delete",
+      "card.set_capability",
+      "secrets.read.KITPASS_PRIVATE_X",
+      "secrets.read.KITPASS_BACKUP_X",
+      "secrets.read.KITPASS_RESTORE",
+      "secrets.read." + id,
+    ]) {
+      store.grants.push({
+        ...store.grants[0],
+        leafId: op.endsWith(id) ? "everyone" : "friend",
+        ops: [op],
+      });
+      assert.match(await cli(["list"], [], true), /grants/);
+      store.grants.pop();
+    }
+    const originalLogin = secrets.get(id);
+    secrets.set(id, "broken");
+    assert((await cli(["list"], [], true)).includes(id));
+    secrets.set(id, originalLogin);
+    store.grants.push({
+      ...store.grants[0],
+      leafId: "friend",
+      wireId: "viaRoom",
+      on: "room:Personal",
+      ops: ["secrets.read." + id, "secrets.list"],
+    });
+    assert.match(await cli(["shares"]), /Manage in Kitshn/);
+    store.grants.pop();
     previewOverride = true;
     assert.match(await cli(["list"], [], true), /preview/);
     previewOverride = false;
@@ -420,18 +473,58 @@ try {
       assert.equal(data.readUInt32LE(), data.length - 4);
       return JSON.parse(data.subarray(4).toString());
     };
+    const stamp = managed
+      ? (await host({ action: "vault.open" })).stamp
+      : undefined;
+    if (managed) {
+      state.zone = "another.example.invalid";
+      assert((await host({ action: "list", stamp })).lock);
+      state.zone = "vault.example.invalid";
+      assert((await host({ action: "list" })).lock);
+      assert((await host({ action: "read", key: result.key })).lock);
+      state.pauseMode = "pause";
+      assert((await host({ action: "read", key: result.key, stamp })).lock);
+      state.pauseMode = "off";
+    }
     assert(
-      (await host({ action: "list" })).entries.some(
+      (await host({ action: "list", stamp })).entries.some(
         (e) => e.key === result.key,
       ),
     );
     assert.equal(
-      (await host({ action: "read", key: result.key })).item.password,
+      (await host({ action: "read", key: result.key, stamp })).item.password,
       "synthetic-login-value",
     );
-    assert((await host({ action: "read", key: "SOMETHING_ELSE" })).error);
+    assert(
+      (await host({ action: "read", key: "SOMETHING_ELSE", stamp })).error,
+    );
     await host({ action: "list" }, "b".repeat(32));
     if (managed) {
+      // Large passwords keep the list small while the encrypted file exceeds Chrome's reply cap.
+      const bigKeys = Array.from(
+        { length: 40 },
+        (_, i) => "KITPASS_" + String(i).padStart(32, "0"),
+      );
+      for (const [i, key] of bigKeys.entries())
+        secrets.set(
+          key,
+          JSON.stringify({
+            name: "Synthetic",
+            origin: "https://example.invalid",
+            username: "bulk" + i,
+            password: Buffer.from(
+              crypto.getRandomValues(new Uint8Array(22000)),
+            ).toString("base64"),
+          }),
+        );
+      const large = await host({ action: "vault.open" });
+      assert.equal(large.items.length, 41);
+      assert.match(
+        (await host({ action: "vault.backup", stamp: large.stamp })).error,
+        /1 MiB/,
+      );
+      assert(![...secrets.keys()].some((k) => k.startsWith("KITPASS_BACKUP_")));
+      for (const key of bigKeys) secrets.delete(key);
       await cli(["connect", "another", "--passkey"]);
       assert.match((await host({ action: "vault.open" })).error, /Register/);
       await cli(["connect", "shared", "--passkey"]);
@@ -499,24 +592,28 @@ try {
           mkdirSync(dir, { recursive: true });
           copyFileSync(source, join(dir, manifest));
         }
-        const listed = await worker.evaluate(async () =>
-          chrome.runtime.sendNativeMessage("com.kitshn.kitpass", {
-            action: "list",
-          }),
+        const listed = await worker.evaluate(
+          async (stamp) =>
+            chrome.runtime.sendNativeMessage("com.kitshn.kitpass", {
+              action: "list",
+              stamp,
+            }),
+          stamp,
         );
         assert(
           listed.entries?.some((e) => e.key === result.key),
           listed.error,
         );
         const ok = await worker.evaluate(
-          async (key) =>
+          async ({ key, stamp }) =>
             (
               await chrome.runtime.sendNativeMessage("com.kitshn.kitpass", {
                 action: "read",
                 key,
+                stamp,
               })
             ).item?.origin === "https://example.invalid",
-          result.key,
+          { key: result.key, stamp },
         );
         assert(ok);
         if (managed) {
@@ -638,6 +735,18 @@ try {
           assert((await cli(["get", newId])) === "changed-value");
           await full.locator("input[type=search]").fill("Test login");
           await click("Edit");
+          await wait("Edit login");
+          await full.locator("input[type=password]").fill("partial-update");
+          await full.locator("textarea").fill("disposable");
+          stopPrivate = true;
+          await click("Update login");
+          await wait("Save unconfirmed. 1 of 2 operations returned.");
+          await shot("managed-partial");
+          stopPrivate = false;
+          await click("Use Kitshn passkey");
+          await wait("Test login");
+          await full.locator("input[type=search]").fill("Test login");
+          await click("Edit");
           await click("Delete");
           await click("Confirm delete");
           await wait("Vault updated");
@@ -662,6 +771,35 @@ try {
             )),
           );
           deny = false;
+          await wait("Access or vault changed");
+          state.viewer.memberId = "friend";
+          store.grants.push({ ...wire, leafId: "friend", wireId: wire.id });
+          await click("Use Kitshn passkey");
+          await wait("Shared logins");
+          await click("Check Kitshn access");
+          await wait("One approval");
+          await shot("managed-once");
+          await full.evaluate(() =>
+            Object.defineProperty(navigator, "clipboard", {
+              value: {
+                writeText: async (s) => {
+                  window.testCopy = s === "synthetic-login-value";
+                },
+              },
+            }),
+          );
+          const before = calls.filter((c) => c.op === "secrets.read").length;
+          onceRead = true;
+          await click("Copy password");
+          await wait("Copied to clipboard");
+          assert(await full.evaluate(() => window.testCopy));
+          assert.equal(
+            calls.filter((c) => c.op === "secrets.read").length,
+            before + 1,
+          );
+          assert(!onceRead);
+          store.grants.pop();
+          state.viewer.memberId = "member";
           console.log(
             "Chrome managed unlock, filtered metadata, import, popup fill, edit, deletion and lock passed",
           );
@@ -697,7 +835,15 @@ try {
     const data = readFileSync(saved, "utf8");
     assert(!data.includes("updated-value") && !data.includes("private note"));
     await cli(["restore", saved], [], true);
+    const startDelete = calls.length;
     await cli(["remove", id], ["delete"]);
+    assert.deepEqual(
+      calls
+        .slice(startDelete)
+        .filter((c) => c.op === "secrets.delete")
+        .map((c) => c.key),
+      ["KITPASS_PRIVATE_" + id.slice(8), id],
+    );
     const key = [...secrets.keys()].find((k) =>
       k.startsWith("KITPASS_BACKUP_"),
     );
@@ -731,6 +877,10 @@ try {
     assert(newId !== id && (await cli(["get", newId])) === "updated-value");
     assert(calls.every((c) => c.path.startsWith("/op/passkey/")));
     assert(!calls.some((c) => c.op.startsWith("site.")));
+    secrets.set("KITPASS_RESTORE", "broken marker");
+    await cli(["favorite", newId], [], true);
+    await cli(["stop-restore"]);
+    assert(!secrets.has("KITPASS_RESTORE") && secrets.has(newId));
     console.log(
       "Managed backup, fresh IDs, no site KV or recovery file, live Wire and passkey checks passed",
     );

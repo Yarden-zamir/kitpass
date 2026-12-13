@@ -425,8 +425,21 @@ function App() {
     try {
       await action();
     } catch (error) {
-      if (error instanceof StaleVault) await lock();
-      else E(message(error));
+      if (error instanceof StaleVault) {
+        if (nativeVault)
+          try {
+            sessionStorage.setItem(
+              "kitpass.lockReason",
+              error.message.startsWith("Save unconfirmed.")
+                ? error.message.split(" operations returned.")[0] +
+                    " operations returned. Check saved logins before retry."
+                : "Access or vault changed. Unlock again and check saved logins.",
+            );
+          } catch {
+            /* Lock even if the browser disallows session storage. */
+          }
+        await lock();
+      } else E(message(error));
     } finally {
       B(false);
     }
@@ -470,6 +483,11 @@ function App() {
         setConnection(await native("status"));
         const scope = await resume("native");
         if (scope) await openManaged(scope);
+        const reason = sessionStorage.getItem("kitpass.lockReason");
+        if (reason) {
+          E(reason);
+          sessionStorage.removeItem("kitpass.lockReason");
+        }
         return;
       }
       const record = await sync();
@@ -496,7 +514,11 @@ function App() {
     if (!vault && !pending && !managed) return;
     const expire = () => {
       if (Date.now() - activity.current >= timeout) {
-        lock();
+        if (extension && (managed || vault)) {
+          void lock(true);
+          return true;
+        }
+        void lock();
         return true;
       }
     };
@@ -515,11 +537,20 @@ function App() {
         }
       }
     }
+    function onRenew(changes: Record<string, chrome.storage.StorageChange>) {
+      const value = changes.session?.newValue;
+      if (!value || typeof value !== "object" || !("until" in value)) return;
+      const until = value.until;
+      if (typeof until === "number" && until > Date.now())
+        activity.current = until - timeout;
+    }
+    if (extension) chrome.storage.session.onChanged.addListener(onRenew);
     const timer = setInterval(expire, 1000);
     window.addEventListener("keydown", active);
     window.addEventListener("pointerdown", active);
     document.addEventListener("visibilitychange", expire);
     return () => {
+      if (extension) chrome.storage.session.onChanged.removeListener(onRenew);
       clearInterval(timer);
       window.removeEventListener("keydown", active);
       window.removeEventListener("pointerdown", active);
@@ -1096,6 +1127,16 @@ function App() {
                     <Download />
                     Encrypted backup
                   </Button>
+                  {managed.restoring && (
+                    <Button
+                      tip="End restore and keep all logins already saved."
+                      onClick={() =>
+                        void task(() => changeManaged("stop-restore"))
+                      }
+                    >
+                      Stop restore and keep saved logins
+                    </Button>
+                  )}
                   {(!items.length || managed.restoring) && (
                     <label>
                       {managed.restoring

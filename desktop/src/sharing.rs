@@ -25,7 +25,7 @@ impl Kitpass {
             )));
         if self.screen == Share {
             let mut panel=p.card().child(title(self.share_title.clone()))
-       .child(p.muted(if d["live"]==true {"This Wire grants access to this login and future edits. Notes stay private. The timer ends only this Wire."}else{"Kitshn stores a copy without notes. The timer ends this Wire only. Copies and other grants can remain."}));
+       .child(p.muted(if d["live"]==true {"This Wire grants access to this login and future edits. This Wire excludes notes. The timer ends only this Wire."}else{"Kitshn stores a copy without notes. The timer ends this Wire only. Copies and other grants can remain."}));
             let members = d["members"].as_array().unwrap();
             let query = self.read("Find a member", cx).to_lowercase();
             let recipient = members.iter().find(|m| m["id"] == self.who);
@@ -195,7 +195,14 @@ impl Kitpass {
                     ),
             );
             let info = &d["info"];
-            if info["key"] == key {
+            if let Some(grants) = item["otherAccess"].as_array() {
+                for g in grants {
+                    panel = panel.child(p.muted(text(g)));
+                }
+            }
+            if item["oneShot"] == true {
+                panel=panel.child(p.muted("Use Copy password to request access. After approval, copy again to use one read."));
+            } else if info["key"] == key {
                 panel = panel.child(p.muted(format!(
                     "{} · {} · {}",
                     text(&info["name"]),

@@ -32,11 +32,16 @@ export function active() {
   if (closed || closing) throw Error();
 }
 export async function lock(expiredOnly = false) {
-  if (typeof document !== "undefined") closing = true;
+  if (!expiredOnly && typeof document !== "undefined") closing = true;
   if (location.protocol === "chrome-extension:") {
     const locked = await serial(async () => {
       const { session } = await read();
-      if (expiredOnly && (!session || session.until > Date.now())) return false;
+      if (expiredOnly && !session) {
+        closePage();
+        return false;
+      }
+      if (expiredOnly && session && session.until > Date.now()) return false;
+      if (typeof document !== "undefined") closing = true;
       await chrome.storage.session.set({
         session: null,
         epoch: crypto.randomUUID(),
