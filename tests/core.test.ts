@@ -346,3 +346,74 @@ test("personal and card writes verify the principal and passkey before KV", asyn
     fixture.stop(true);
   }
 });
+
+import { contactChoices, fieldName } from "../src/contact";
+import type { Entry } from "../src/catalog";
+describe("Contact form suggestions", () => {
+  const item = (
+    key: string,
+    card = "Home",
+    access: Entry["access"] = "Copy",
+    kind: Entry["kind"] = "value",
+  ): Entry => ({
+    key,
+    kind,
+    access,
+    protected: false,
+    cardId: card,
+    card,
+    room: "Personal",
+  });
+  test("matches unique names within one card, skips duplicates and restricted keys", () => {
+    const choices = contactChoices(
+      [
+        "email",
+        "address-level2",
+        "tel",
+        "name",
+        "family-name",
+        "postal-code",
+        "given-name",
+      ],
+      [
+        item("WORK_EMAIL", "Work"),
+        item("CITY", "Work", "Ask"),
+        item("HOME_CITY"),
+        item("EMAIL"),
+        item("EMAIL_ADDRESS"),
+        item("PHONE", "Home", "Copy", "secret"),
+        item("FULL_NAME", "Home", "Passkey"),
+        item("FIRST_NAME"),
+        item("LAST_NAME"),
+        item("ZIP_CODE"),
+        item("TEL", "Empty", "View only"),
+      ],
+    );
+    expect(choices.map((c) => [c.label, c.mapping])).toEqual([
+      [
+        "Personal / Home",
+        {
+          "address-level2": "HOME_CITY",
+          "given-name": "FIRST_NAME",
+          "family-name": "LAST_NAME",
+          "postal-code": "ZIP_CODE",
+        },
+      ],
+      ["Personal / Work", { email: "WORK_EMAIL" }],
+    ]);
+    expect(choices[0].items.map((i) => i.key)).not.toContain("PHONE");
+    expect(fieldName("address-level2")).toBe("City");
+  });
+  test("a contact qualifier only suggests keys from that context", () => {
+    const usage = { email: "work", tel: "home" } as const;
+    const fields = Object.keys(usage);
+    const items = [item("HOME_EMAIL"), item("EMAIL"), item("WORK_TEL")];
+    expect(contactChoices(fields, items, usage)[0].mapping).toEqual({});
+    items.push(item("WORK_EMAIL"), item("HOME_PHONE"));
+    expect(contactChoices(fields, items, usage)[0].mapping).toEqual({
+      email: "WORK_EMAIL",
+      tel: "HOME_PHONE",
+    });
+    expect(fieldName("email", "work")).toBe("Work email");
+  });
+});

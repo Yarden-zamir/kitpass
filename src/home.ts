@@ -1,27 +1,29 @@
 // One Kitshn map drives discovery in every client. No vault contents or
 // approvals are needed to decide which actions to offer.
 import { describeAccount } from "./auth";
-import { catalogFor, type Catalog } from "./catalog";
+import { catalogFor, discover, type Catalog } from "./catalog";
 import { check, message } from "./model";
-import { enforced, LoginRequired, managed, op, passkey } from "./native";
-import { identity, visibleVaults, type MapState } from "./sharing";
+import { enforced, LoginRequired, managed, passkey } from "./native";
+import { identity, visibleVaults } from "./sharing";
+import { authority } from "./managed";
 
-export type Home = ReturnType<typeof home>;
-export function home(
+type Link = { secrets: boolean; values: boolean };
+export type Home = Awaited<ReturnType<typeof home>>;
+export async function home(
   strong = false,
-  chrome?: { secrets: boolean },
+  chrome?: Link,
   expected?: string,
+  activeScope?: string,
+  loadCard?: string,
 ) {
   strong = enforced || strong === true;
-  const map: MapState = op("state.read", {}, strong);
+  const { map, stores } = await discover(strong, !chrome || chrome.secrets);
   const viewer = identity(map);
   check(
     !expected || viewer === expected,
     "Kitshn account changed. Refresh and review access.",
   );
-  if (map.viewer.memberId === "everyone") throw new LoginRequired("login");
   const account = describeAccount(map, strong, managed);
-  check(!account.paused, "Kitshn is paused. Try again after access resumes.");
   const available = visibleVaults(map, strong);
   const gated = strong
     ? []
@@ -30,13 +32,14 @@ export function home(
       );
   const vaults = [...available, ...gated]
     .filter((v) => !chrome || v.id === managed)
-    .map(({ id, name, room, owner, audience, choice }) => ({
+    .map(({ id, name, room, owner, audience, choice, requiresProof }) => ({
       name,
       room,
       owner,
       choice,
       audience: owner ? audience : [],
       connected: id === managed,
+      requiresProof: requiresProof || (id === managed && passkey),
       protected:
         !strong &&
         (gated.some((g) => g.id === id) || (id === managed && passkey)),
@@ -46,25 +49,69 @@ export function home(
   let notice = "";
   if (!chrome || chrome.secrets) {
     try {
-      catalog = catalogFor(map, strong);
+      check(stores, "Missing item index.");
+      check(!loadCard || expected === viewer, "Refresh before you load names.");
+      catalog = await catalogFor(
+        map,
+        strong,
+        stores,
+        chrome && { values: chrome.values, vault: managed },
+        loadCard,
+      );
+      notice = catalog.notice ?? "";
     } catch (error) {
-      if (error instanceof LoginRequired) throw error;
-      notice = "Could not list Kitshn secrets. Refresh to try again.";
+      if (error instanceof LoginRequired || loadCard) throw error;
+      notice = "Could not list Kitshn items. Refresh to try again.";
     }
   }
-  return { account, viewer, vaults, catalog, notice };
+  let resumeVault = false;
+  if (activeScope && managed && (!passkey || strong)) {
+    try {
+      const current = authority(viewer, map, strong);
+      resumeVault = current.scope === activeScope;
+      if (!resumeVault && strong && !passkey) {
+        const ordinary = authority(viewer, map, false);
+        resumeVault =
+          current.owner === ordinary.owner && ordinary.scope === activeScope;
+      }
+    } catch {
+      // A removed vault must not make unrelated items inaccessible.
+    }
+  }
+  return { account, viewer, vaults, catalog, notice, resumeVault };
 }
-export function homeCommand(
+export async function homeCommand(
   strong: boolean,
-  chrome?: { secrets: boolean },
+  chrome?: Link,
   expected?: string,
+  resume = false,
+  activeScope?: string,
+  loadCard?: string,
 ) {
   try {
-    return { home: home(strong, chrome, expected) };
+    return {
+      home: await home(strong, chrome, expected, activeScope, loadCard),
+    };
   } catch (error) {
+    // An expired optional passkey is not an expired Kitshn login. A background
+    // refresh can drop the elevated view, never replay the requested action.
+    if (
+      resume &&
+      !loadCard &&
+      strong &&
+      !enforced &&
+      error instanceof LoginRequired &&
+      error.method === "passkey"
+    )
+      return homeCommand(false, chrome, expected, false, activeScope);
     return {
       error: message(error),
-      auth: error instanceof LoginRequired ? error.method : undefined,
+      auth:
+        error instanceof LoginRequired
+          ? passkey && chrome && !chrome.secrets
+            ? "passkey"
+            : error.method
+          : undefined,
     };
   }
 }

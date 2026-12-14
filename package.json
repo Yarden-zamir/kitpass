@@ -1,6 +1,6 @@
 {
   "name": "kitpass",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -9,6 +9,9 @@
     "start": "node scripts/local.mjs",
     "desktop": "cargo run --manifest-path desktop/Cargo.toml",
     "test": "bun test tests/core.test.ts",
+    "test:everyday": "node tests/everyday.mjs",
+    "test:fields": "node tests/form-field.mjs",
+    "test:stores": "bun --no-env-file --no-install tests/kitshn-stores.mjs",
     "test:login": "node tests/login.mjs",
     "e2e": "node tests/flows.mjs",
     "test:site": "node tests/site.mjs",

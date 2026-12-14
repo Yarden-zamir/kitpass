@@ -1,5 +1,5 @@
 import { check, login, Problem, message, type Login } from "./model";
-import { op, shares, managed, passkey } from "./native";
+import { op, shares, managed, passkey, enforced } from "./native";
 
 export const keyPattern = /^KITPASS_[A-F0-9]{32}$/;
 const minutes = { "15m": 15, "1h": 60, "24h": 1440 };
@@ -106,13 +106,15 @@ export function roomPath(map: MapState, id: string) {
     seen.add(id);
     const room = map.rooms.find((r) => r.id === id);
     if (!room) break;
-    names.unshift(room.name === id ? "Untitled Room" : room.name);
+    if (room.name?.trim() && room.name !== id) names.unshift(room.name.trim());
     id = room.parentRoomId ?? "";
   }
   return names.join(" / ") || "Kitshn";
 }
 export function cardName(card: Card) {
-  return card.name && card.name !== card.id ? card.name : "Untitled card";
+  return card.name?.trim() && card.name !== card.id
+    ? card.name.trim()
+    : "Kitshn";
 }
 export function identity(map: MapState) {
   const viewer = map.members.find((m) => m.id === map.viewer.memberId);
@@ -128,7 +130,8 @@ export function identity(map: MapState) {
     )
     .digest("hex");
 }
-export function vaults(strong = passkey) {
+export function vaults(strong = false) {
+  strong = enforced || strong;
   return visibleVaults(op("state.read", {}, strong), strong);
 }
 export function visibleVaults(map: MapState, strong: boolean) {
@@ -138,6 +141,7 @@ export function visibleVaults(map: MapState, strong: boolean) {
   );
   return map.cards
     .flatMap((card) => {
+      if (!card.name?.trim() || card.name === card.id) return [];
       const mine = card.grants.filter(
         (g) =>
           g.leafId === map.viewer.memberId &&
@@ -172,7 +176,12 @@ export function visibleVaults(map: MapState, strong: boolean) {
           ]),
         )
         .digest("hex");
-      return [{ id: card.id, name, room, choice, owner, audience }];
+      const requiresProof = mine.every(
+        (g) => g.needsPasskey || (owner && (g.ops !== null || !!g.asks)),
+      );
+      return [
+        { id: card.id, name, room, choice, owner, audience, requiresProof },
+      ];
     })
     .sort(
       (a, b) => a.room.localeCompare(b.room) || a.name.localeCompare(b.name),
@@ -181,11 +190,11 @@ export function visibleVaults(map: MapState, strong: boolean) {
 export function selectedVault(choice: string, strong: boolean) {
   const selected = vaults(strong).find((card) => card.choice === choice);
   check(selected, "Vault access changed. Refresh the list and choose again.");
-  return selected.id;
+  return selected;
 }
-export function context() {
+export function context(state?: MapState) {
   check(shares, "Set a dedicated Kitshn vault for shared logins first.");
-  const map = op("state.read", {}) as MapState;
+  const map: MapState = state ?? op("state.read", {});
   const card = map.cards.find((c) => c.id === shares);
   check(card, "The shared vault is unavailable.");
   if (managed) {
@@ -290,8 +299,19 @@ function fingerprint({ card, map }: ReturnType<typeof context>) {
     )
     .digest("hex");
 }
-export function directory() {
+// An approval can hide even the site's name. Let the sender and recipient
+// match the same login without reading it or using its position in a list.
+function shareReference(key: string) {
+  const hex = new Bun.CryptoHasher("sha256")
+    .update(key)
+    .digest("hex")
+    .slice(0, 8)
+    .toUpperCase();
+  return hex.slice(0, 4) + " " + hex.slice(4);
+}
+export function directory(logins: Pick<Login, "id" | "name">[] = []) {
   const { card, map, wires } = context();
+  const titles = new Map(logins.map((item) => [item.id, item.name]));
   // Kitshn omits keys that require an Ask or a stronger session from secrets.list.
   const restricted = new Set(
     card.grants
@@ -338,6 +358,12 @@ export function directory() {
     .filter((k) => k.secret && keyPattern.test(k.key))
     .map(({ key }) => {
       const meta = card.capabilities.values_meta?.config.keys?.[key];
+      const reference = shareReference(key);
+      const approval = mine.find(
+        (g) => g.asks && (broad(g) || g.ops?.includes("secrets.read." + key)),
+      );
+      const approver = members.find((m) => m.id === approval?.asks)?.name;
+      const title = titles.get(key) || meta?.description?.trim();
       const expiry = meta?.expiresAt;
       const state = expiry
         ? (expiry <= Date.now()
@@ -350,9 +376,9 @@ export function directory() {
         : "";
       return {
         key,
-        oneShot: mine.some(
-          (g) => g.asks && (broad(g) || g.ops?.includes("secrets.read." + key)),
-        ),
+        reference,
+        named: !!title,
+        oneShot: !!approval,
         otherAccess: card.grants
           .filter(
             (g) =>
@@ -369,7 +395,13 @@ export function directory() {
               timed(g.endsAt) +
               " · Manage in Kitshn",
           ),
-        label: meta?.description || key.slice(-8),
+        label:
+          title ||
+          [
+            cardName(card),
+            approver ? "Ask " + approver : "Shared login",
+            reference,
+          ].join(" · "),
         state: restricted.has(key)
           ? "Check access to request approval or use a passkey"
           : state,
@@ -543,7 +575,12 @@ export function share(entry: Login, grant: Grant) {
         observed.ops?.[0] === "secrets.read." + key,
       "Check the Wire in Kitshn.",
     );
-    return { key, wireId: result.wireId as string, endsAt };
+    return {
+      key,
+      wireId: result.wireId as string,
+      endsAt,
+      reference: shareReference(key),
+    };
   } catch (error) {
     throw new Problem(
       "Share incomplete. Check " +
@@ -555,8 +592,31 @@ export function share(entry: Login, grant: Grant) {
 }
 export function shared(key: string) {
   check(shares && keyPattern.test(key), "Choose a shared Kitpass key.");
-  if (managed) context();
-  const { value } = op("secrets.read", { cardId: shares, key });
+  let proof = passkey;
+  if (managed) {
+    const { card, map } = context();
+    const routes = card.grants.filter(
+      (g) =>
+        live(g) &&
+        g.level === "control" &&
+        (g.leafId === map.viewer.memberId || g.leafId === "everyone") &&
+        (broad(g) || g.ops?.includes("secrets.read." + key)),
+    );
+    if (!proof && routes.length && routes.every((g) => g.needsPasskey)) {
+      check(
+        map.members.find((m) => m.id === map.viewer.memberId)?.verifier ===
+          "person",
+        "Sign in as a person to use a Kitshn passkey.",
+      );
+      const verified = context(op("state.read", {}, true));
+      check(
+        identity(verified.map) === identity(map),
+        "Kitshn account changed. Refresh shared logins.",
+      );
+      proof = true;
+    }
+  }
+  const { value } = op("secrets.read", { cardId: shares, key }, proof);
   const row = JSON.parse(value);
   return login({ ...row, id: key, favorite: false, note: "" });
 }

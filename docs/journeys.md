@@ -15,7 +15,7 @@ For each task, answer these questions before release.
 | State | Check session | Sign in or renew | Open or change data | Cancel, lock or restart |
 | --- | --- | --- | --- | --- |
 | Missing Kitshn or server | Show setup guidance | Report missing dependency | Keep closed | Check again |
-| Active session | Show vaults and secret names together | No browser prompt | Read values only on request | Lock clears the list |
+| Active session | Show named items and vaults together | No browser prompt | Read only selected content | Lock clears the list |
 | No session | Offer Kitshn sign-in | Start only after a click | Keep closed | Keep the saved connection |
 | Protected item | Check for a current Kitshn passkey session | Show confirmation only if needed | Require a fresh action after browser approval | Return to discovery |
 | Machine or integration | Show the current Member type | Refuse personal passkey claims | Apply the caller’s Wires | Keep the caller unchanged |
@@ -26,10 +26,39 @@ For each task, answer these questions before release.
 | Denied, timed out or unverified | Retry a read | Offer a fresh attempt | Keep closed | No automatic replay |
 | Verified | Show actual Member, kind and zone | Invalidate other Chrome views before Chrome login | Check current access first | Keep Kitshn signed in |
 | Paused | Show Pause | A login cannot override Pause | Refuse | Recheck on return |
-| No vault | Browse authorized secrets | Check Member again | Choose or create by Room | Keep prior connection |
+| No vault | Browse authorized secrets and values | Check Member again | Choose or create by Room | Keep prior connection |
+| First Room requires proof | Offer Use passkey in the Room picker | Return to Room selection after confirmation | Create only after a separate choice | Never replay creation |
 | Empty card request interrupted | Inspect Room before retry | Never replay creation | Reject an existing name | Do not auto-connect |
-| Chrome unlinked or stale | Offer link ID | Link in desktop first | Keep closed | Keep cross-card access off by default |
+| Chrome unlinked | Offer the matching Mac folder or manual setup | Require Link extension in desktop | Check the folder and selected vault again | Keep cross-card access off by default |
+| Chrome link or vault changed | Show the change | Offer the same verified folder for a new vault | Require Replace link before activation | A stale panel cannot replace, update or unlink a newer choice |
+| Chrome setup before sign-in or from a site | Get the target from Link Chrome | Leave unrelated sign-in state intact | Check the actual registration | Keep Try again clear of the error message |
+| Chrome already linked | Show the current permission | Reuse the linked extension | Require Update access for a change | Leave the previous access intact |
 | Independent site | Use site access | Use site browser flow | Keep independent encryption | Discard local session |
+
+## Everyday actions
+
+| Start | Action | Expected result |
+| --- | --- | --- |
+| Current Kitshn session | Search by Room and key, then press Enter | Show only named results. Copy one item. |
+| Search result selected | Refresh while the result moves or disappears | Keep the same item selected. Disable Enter if the item disappears. |
+| Last card in Access | Lose the grant, refresh and press Enter | Leave all results unselected. Wait for a new choice. |
+| Concurrent Chrome views | Start a vault open and a refresh, then save a login elsewhere | Keep the latest login labels. Recheck the current account before display. |
+| Ordinary vault and a protected value | Confirm access to the value and reopen the Chrome popup | Offer Fill field. Keep the vault on its ordinary session. |
+| Shared recipient with protected full control | Confirm the passkey and return to the vault | Drop the shared view. Open under the current role. |
+| Hidden names | Open Access | Show a card and a useful action. Never invent a key. |
+| A narrow grant with readable plain values | Choose Load names | Read one list and keep only names. Other cards remain available. |
+| Optional passkey expired | Reopen the finder | Keep ordinary access. Ask for proof only for a protected item. |
+| Login vault open | Copy a login or fill its site | Check grants and preview overrides. Read only the selected login. |
+| CLI with multiline input | Add and replace a secret or value | Read back every line, with internal blank lines and spaces intact. |
+| Item editor in another filter | Save a value under Secrets | Show the saved key in Values and keep its card selected. |
+| New login | Start from a different search or filter and save a new login | Select the saved account. Return the previous query on cancel. |
+| Approval-only shared login | Remove a different grant and refresh | Keep the same label and reference without a password read. |
+| Value editor | Change types, replace, delete or cancel | Clear the previous draft on a type change. Require a new name for a duplicate. |
+| Focused text input | Choose Fill field | Insert only the selected plain value after a destination check. |
+| Country or region menu | Select an empty menu and try a matching name or code | Fill only a unique enabled option. Leave an existing selection alone. |
+| Contact form | Review fields, change a key and skip one field | Respect home and work labels. Keep choices within one card. Read only selected keys. Never submit. |
+| Idle managed editor | Leave a draft for five minutes and open a second view before the idle alarm | Discard the draft. Return to current Kitshn access. |
+| Explicit lock or screen lock | Reopen Kitpass | Keep the list hidden until the user returns. |
 
 ## Evidence
 
@@ -37,8 +66,11 @@ For each task, answer these questions before release.
 | --- | --- | --- |
 | Start without a session, sign in, cancel and retry | [Login helper](../tests/login.mjs), [hidden desktop](../desktop/tests/visual.rs), [Chrome](../tests/card.mjs) | Browser launch, Cloudflare Access, hardware passkey and real expiry |
 | Discover a Room, reject changed access, create one empty card, review, connect | [Card fixture](../tests/card.mjs) | Actual Room inheritance, hidden groups and concurrent creation |
-| Link or unlink Chrome, opt in to cross-card secrets, change vault | [Desktop](../desktop/tests/visual.rs), [native messaging](../tests/card.mjs) | Load unpacked and check Chrome policy on a clean Mac |
+| Link or unlink Chrome, opt in to cross-card secrets, change vault | [Desktop](../desktop/tests/visual.rs), [bundle](../tests/bundle.mjs), [native messaging](../tests/card.mjs) | Load unpacked and check Chrome policy on a clean Mac |
 | Browse, request access and copy after approval | [Card fixture](../tests/card.mjs) | Separate Members, real approval delivery and timed expiry |
+| Search, copy a single login and reuse a session | [Delayed fixture](../tests/everyday.mjs) | Physical devices and real network conditions |
+| Verify typed reads, writes, one-time Asks and session expiry | [Kitshn store and rule engine](../tests/kitshn-stores.mjs) | Live sign-in, production grants and remote persistence |
+| Fill ordinary fields | [MV3 field tests](../tests/form-field.mjs), [popup](../tests/card.mjs) | Third-party form markup and browser policy |
 | Save, edit, search, import, fill and lock | [Chrome](../tests/card.mjs), [site and device](../tests/flows.mjs) | OS clipboard and system lock notifications |
 | Back up, interrupt restore, resume and verify | [Managed](../tests/card.mjs), [independent](../tests/flows.mjs) | Recover a separate test profile |
 | Update, reject damaged bundles and retain settings | [Installer](../tests/bundle.mjs) | Distribution signature and notarization |

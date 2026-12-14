@@ -6,6 +6,7 @@ import { managed, passkey, shares, usePasskey, LoginRequired } from "./native";
 import {
   snapshot,
   authority,
+  readLogin,
   accessLost,
   summary,
   current,
@@ -19,6 +20,9 @@ import {
 import { login, preview, merge, fileLimit } from "./model";
 import {
   existsSync,
+  lstatSync,
+  readdirSync,
+  realpathSync,
   unlinkSync,
   mkdirSync,
   writeFileSync,
@@ -27,7 +31,8 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
 import { check, message } from "./model";
 import { directory, shared } from "./sharing";
 
@@ -39,6 +44,7 @@ const registration = managed
     ? "Kitpass shared logins"
     : "Kitpass";
 const withSecrets = registration + " · Kitshn secrets";
+const withItems = registration + " · Kitshn secrets and values";
 function folder() {
   check(
     ["darwin", "linux"].includes(process.platform),
@@ -52,7 +58,77 @@ function folder() {
     "NativeMessagingHosts",
   );
 }
-export function install(id: string, secrets = false) {
+// Compare only the files in Kitpass's own extension folder. Never inspect a
+// Chrome profile or follow a link out of the folder.
+function matchesBundle(source: string, installed: string): boolean {
+  if (!lstatSync(installed).isDirectory()) return false;
+  const original = readdirSync(source, { withFileTypes: true });
+  if (readdirSync(installed).length !== original.length) return false;
+  return original.every((entry) => {
+    const reference = join(source, entry.name);
+    const target = join(installed, entry.name);
+    if (entry.isDirectory()) return matchesBundle(reference, target);
+    const file = lstatSync(target);
+    return (
+      entry.isFile() &&
+      file.isFile() &&
+      file.nlink === 1 &&
+      file.size === lstatSync(reference).size &&
+      readFileSync(reference).equals(readFileSync(target))
+    );
+  });
+}
+function installedExtension() {
+  if (
+    process.platform !== "darwin" ||
+    !process.execPath.endsWith("/Contents/MacOS/kitpass-cli")
+  )
+    return;
+  try {
+    const source = join(dirname(process.execPath), "../Resources/Chrome");
+    const folder = join(
+      realpathSync(homedir()),
+      "Library/Application Support/Kitpass/Chrome",
+    );
+    if (
+      !existsSync(source) ||
+      realpathSync(folder) !== folder ||
+      !matchesBundle(source, folder)
+    )
+      return;
+    // Chromium uses the canonical path for unpacked extensions without a key.
+    const digest = createHash("sha256")
+      .update(folder)
+      .digest("hex")
+      .slice(0, 32);
+    return Array.from(
+      digest,
+      (hex) => "abcdefghijklmnop"[parseInt(hex, 16)],
+    ).join("");
+  } catch {
+    return;
+  }
+}
+const linkChanged = "The vault or Chrome link changed. Open Link Chrome again.";
+export function desktopLink(remove: boolean, revision?: string) {
+  if (remove) {
+    const existing = chromeLink();
+    check(existing.linked && existing.revision === revision, linkChanged);
+    unlinkSync(join(folder(), host + ".json"));
+  }
+  const status = chromeLink();
+  if (status.current) return status;
+  const suggested = installedExtension();
+  return status.linked && status.extension !== suggested
+    ? status
+    : { ...status, suggested };
+}
+export function install(
+  id: string,
+  secrets = false,
+  values = false,
+  panel?: { revision?: string; updateLink?: boolean; linkFolder?: boolean },
+) {
   check(
     /^[a-p]{32}$/.test(id) && !!Bun.main.startsWith("/$bunfs/"),
     "Copy the link ID from the Kitpass extension.",
@@ -61,38 +137,61 @@ export function install(id: string, secrets = false) {
     managed || shares || secrets,
     "Choose a vault or allow secrets across cards.",
   );
-  chromeLink();
+  const existing = chromeLink();
+  if (panel) check(panel.revision === existing.revision, linkChanged);
+  if (panel?.linkFolder)
+    check(
+      !existing.current &&
+        (!existing.linked || existing.extension === id) &&
+        id === installedExtension(),
+      "The extension or link changed. Open Link Chrome again.",
+    );
+  if (panel?.updateLink)
+    check(existing.current && existing.extension === id, linkChanged);
   const dir = folder();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(
     join(dir, host + ".json"),
     JSON.stringify({
       name: host,
-      description: secrets ? withSecrets : registration,
+      description: values ? withItems : secrets ? withSecrets : registration,
       path: process.execPath,
       type: "stdio",
       allowed_origins: ["chrome-extension://" + id + "/"],
     }),
-    { mode: 0o600 },
+    { mode: 0o600, flag: existing.linked ? "w" : "wx" },
   );
 }
-export function chromeLink(remove = false) {
+function chromeLink() {
   const file = join(folder(), host + ".json");
-  if (!existsSync(file)) return { linked: false };
-  const entry = JSON.parse(readFileSync(file, "utf8"));
+  // Capture both the actual registration and the intended destination when
+  // the link panel opens. Its caller can still be on a sign-in or site screen.
+  const raw = existsSync(file) ? readFileSync(file, "utf8") : null;
+  const revision = createHash("sha256")
+    .update(JSON.stringify([process.execPath, registration, shares, raw]))
+    .digest("hex");
+  if (raw === null) return { linked: false, revision };
+  const entry = JSON.parse(raw);
   check(
     entry.name === host && entry.path === process.execPath,
     "A different Kitpass installation manages Chrome.",
   );
-  if (remove) {
-    unlinkSync(file);
-    return { linked: false };
-  }
+  const origins = entry.allowed_origins;
+  const extension =
+    Array.isArray(origins) &&
+    origins.length === 1 &&
+    typeof origins[0] === "string"
+      ? /^chrome-extension:\/\/([a-p]{32})\/$/.exec(origins[0])?.[1]
+      : undefined;
   return {
     linked: true,
-    current: [registration, withSecrets].includes(entry.description),
-    secrets: entry.description === withSecrets,
-    extension: entry.allowed_origins?.[0]?.split("/")[2],
+    revision,
+    current:
+      !!extension &&
+      [registration, withSecrets, withItems].includes(entry.description),
+    secrets: [withSecrets, withItems].includes(entry.description),
+    values: entry.description === withItems,
+    extension,
   };
 }
 function read(n: number) {
@@ -111,6 +210,7 @@ type Command = {
   scope?: string;
   key: string;
   entry: import("./model").Login;
+  account?: import("./model").LoginSummary;
   data: string;
   replace: boolean;
 };
@@ -125,9 +225,18 @@ async function vaultCommand(input: Command) {
       check(authority().scope === input.scope, "Kitshn access changed.");
       return { access: true };
     }
+    if (action === "vault.use-login") {
+      return {
+        item: readLogin(key, { scope: input.scope, account: input.account }),
+      };
+    }
     state = current(stamp);
   } catch (error) {
-    return { error: message(error), lock: true };
+    return {
+      error: message(error),
+      auth: error instanceof LoginRequired ? error.method : undefined,
+      lock: true,
+    };
   }
   check(state.owner, "Open Shared to check access.");
   const item = state.items.find((i) => i.id === key);
@@ -204,16 +313,28 @@ export async function chromeHost(origin: string) {
         "Invalid Chrome request.",
       );
       const input = JSON.parse(read(count).toString());
-      const secrets = manifest.description === withSecrets;
+      const values = manifest.description === withItems;
+      const secrets = values || manifest.description === withSecrets;
       if (!secrets && manifest.description !== registration)
         return {
           error:
             "Vault connection changed. Link this extension again in Kitpass desktop.",
-          lock:
-            input.action !== "vault.status" && input.action !== "vault.open",
+          lock: !["vault.status", "vault.open", "vault.home"].includes(
+            input.action,
+          ),
         };
       if ((managed || secrets) && input.action === "vault.home")
-        return homeCommand(input.strong, { secrets }, input.viewer);
+        return {
+          connection: { vault: managed, passkey, secrets, values },
+          ...(await homeCommand(
+            input.strong,
+            { secrets, values },
+            input.viewer,
+            input.resume,
+            input.scope,
+            input.loadCard,
+          )),
+        };
       if (managed && input.action !== "vault.status") usePasskey(input.strong);
       if (secrets || managed) {
         if (input.action === "vault.account")
@@ -224,14 +345,23 @@ export async function chromeHost(origin: string) {
           return await signIn(input.strong === true, (code) => send({ code }));
       }
       if (input.action === "vault.status" && (secrets || managed))
-        return { vault: managed, passkey, secrets };
+        return { vault: managed, passkey, secrets, values };
       if (
-        ["vault.catalog", "vault.secret", "vault.wire-request"].includes(
-          input.action,
-        )
+        [
+          "vault.catalog",
+          "vault.secret",
+          "vault.wire-request",
+          "vault.add-item",
+          "vault.update-item",
+          "vault.delete-item",
+          "vault.form-values",
+        ].includes(input.action)
       ) {
         check(secrets, "Link Chrome with --secrets to browse Kitshn cards.");
-        return catalogCommand({ ...input, action: input.action.slice(6) });
+        return catalogCommand(
+          { ...input, action: input.action.slice(6) },
+          { values, vault: managed },
+        );
       }
       check(managed || shares, "Connect a vault first.");
       if (input.action?.startsWith("vault.")) {
@@ -248,16 +378,21 @@ export async function chromeHost(origin: string) {
           };
         }
       }
+      let logins;
       if (managed) {
         if (!input.stamp) return { error: "Unlock Kitpass first.", lock: true };
         try {
-          current(input.stamp);
+          logins = current(input.stamp).items;
         } catch (error) {
-          return { error: message(error), lock: true };
+          return {
+            error: message(error),
+            auth: error instanceof LoginRequired ? error.method : undefined,
+            lock: true,
+          };
         }
       }
       if (input.action === "list") {
-        const { entries, name, wires } = directory();
+        const { entries, name, wires } = directory(logins);
         return {
           name,
           entries: entries.map(
@@ -280,7 +415,10 @@ export async function chromeHost(origin: string) {
       );
       return { item: shared(input.key) };
     } catch (error) {
-      return { error: message(error) };
+      return {
+        error: message(error),
+        auth: error instanceof LoginRequired ? error.method : undefined,
+      };
     }
   }
   send(await answer());

@@ -97,7 +97,9 @@ for (const target of webOnly ? ["web"] : ["web", "extension"]) {
           manifest_version: 3,
           name: "Kitpass",
           version,
-          description: "Save and fill logins from your encrypted Kitshn vault.",
+          description: native
+            ? "Find Kitshn logins, secrets and values. Fill a matching login or the ordinary fields you choose."
+            : "Save and fill logins from your encrypted Kitshn vault.",
           icons,
           action: {
             default_icon: icons,

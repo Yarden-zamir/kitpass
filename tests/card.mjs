@@ -29,7 +29,8 @@ let version = 0,
   previewOverride = false,
   stopWire = false;
 const calls = [],
-  secrets = new Map();
+  secrets = new Map(),
+  values = new Map();
 const store = {
   id: "shared",
   roomId: "room",
@@ -93,7 +94,9 @@ const toolsCard = {
   capabilities: {},
   grants: [
     makeGrant(null, { level: "view" }),
-    makeGrant(["secrets.list", "secrets.read.DIRECT"], { on: "room:room" }),
+    makeGrant(["secrets.list", "secrets.read.DIRECT", "values.read.PLAIN"], {
+      on: "room:room",
+    }),
     makeGrant(["secrets.read.APPROVAL"], { asks: "approver" }),
     makeGrant(["secrets.read.PROOF"], { needsPasskey: true }),
     makeGrant(["secrets.read.LOCKED"], { endsAt: now - 1 }),
@@ -112,7 +115,10 @@ const single = {
   name: "Release",
   grants: [makeGrant(["secrets.read.ONE"], { asks: "approver" })],
 };
-let approved = false;
+let approved = false,
+  refuseNarrow = false,
+  emptyNarrow = false;
+let delayDiscovery, delayOpen;
 if (managed) state.cards.push(toolsCard, hidden, single);
 const api = createServer(async (req, res) => {
   if (req.method !== "POST") return res.writeHead(404).end();
@@ -120,7 +126,7 @@ const api = createServer(async (req, res) => {
   for await (const c of req) chunks.push(c);
   const body = JSON.parse(Buffer.concat(chunks));
   const op = req.url.split("/").at(-1);
-  calls.push({ path: req.url, op, key: body.key });
+  calls.push({ path: req.url, op, key: body.key, card: body.cardId });
   const send = (obj) =>
     res
       .writeHead(200, { "content-type": "application/json" })
@@ -146,6 +152,11 @@ const api = createServer(async (req, res) => {
     state.cards.push({ ...store, id: "fresh", name: body.name });
     return ok({ cardId: "fresh", changeId: "change" });
   }
+  if (delayDiscovery && (op === "state.read" || op === "deploy.context")) {
+    if (delayDiscovery.started && --delayDiscovery.remaining === 0)
+      delayDiscovery.started.resolve();
+    await delayDiscovery.promise;
+  }
   if (op === "state.read") return ok(state);
   if (op === "deploy.context")
     return ok({
@@ -163,17 +174,27 @@ const api = createServer(async (req, res) => {
           values: ["PLAIN"],
         },
         hidden: { secrets: ["HIDDEN_NAME"], values: [] },
-        shared: { secrets: [...secrets.keys()], values: [] },
+        shared: { secrets: [...secrets.keys()], values: [...values.keys()] },
         unseen: { secrets: ["INVISIBLE"], values: [] },
       },
     });
   if (op === "secrets.list" && body.cardId === "narrow")
-    return ok({
-      keys: [
-        { key: "LIMITED", secret: true },
-        { key: "PLAIN", secret: false },
-      ],
-    });
+    return refuseNarrow
+      ? refuse()
+      : ok({
+          keys: emptyNarrow
+            ? []
+            : [
+                { key: "LIMITED", secret: true },
+                {
+                  key: "PLAIN",
+                  secret: false,
+                  value: "demo-plain-must-not-appear",
+                },
+              ],
+        });
+  if (op === "values.read" && body.cardId === "narrow")
+    return body.key === "PLAIN" ? ok({ value: "Sample" }) : refuse();
   if (op === "secrets.read" && body.cardId === "tools") {
     if (body.key === "APPROVAL") {
       if (!approved) return send({ ok: false, askId: "approval" });
@@ -185,6 +206,8 @@ const api = createServer(async (req, res) => {
       return refuse();
     return ok({ value: "synthetic-login-value" });
   }
+  if (op === "values.read" && body.cardId === "tools")
+    return body.key === "PLAIN" ? ok({ value: "Demo City" }) : refuse();
   if (op === "action.run") {
     assert.equal(body.action, "sample_check");
     assert.equal(body.detach, true);
@@ -221,12 +244,29 @@ const api = createServer(async (req, res) => {
     return ok({ version, value, updatedBy: null, updatedAt: null });
   }
   assert.equal(body.cardId, "shared");
+  if (op === "values.read")
+    return values.has(body.key)
+      ? ok({ value: values.get(body.key) })
+      : refuse();
+  if (op === "values.set" || op === "values.delete") {
+    assert.equal(body.preview, false);
+    if (op === "values.set") values.set(body.key, body.value);
+    else values.delete(body.key);
+    return ok({});
+  }
   if (op === "secrets.inject") {
     assert(
       managed && body.keys.length > 0 && body.keys.every((k) => secrets.has(k)),
     );
+    const batch = Object.fromEntries(body.keys.map((k) => [k, secrets.get(k)]));
+    if (delayOpen) {
+      const pending = delayOpen;
+      delayOpen = undefined;
+      pending.started.resolve();
+      await pending.promise;
+    }
     return ok({
-      values: Object.fromEntries(body.keys.map((k) => [k, secrets.get(k)])),
+      values: batch,
       secretKeys: body.keys,
       offlineCacheTtlMs: null,
     });
@@ -320,24 +360,63 @@ try {
       "Personal / Build tools  DIRECT  Copy",
       "Personal / Build tools  LOCKED  View only",
       "Personal / Build tools  PROOF  Passkey",
-      "Personal / Design  —  View only",
       "Personal / Release  ONE  Ask",
     ].join("\n");
     assert.equal(await cli(["secrets"]), expected);
-    assert.deepEqual(
-      calls.map((c) => c.op),
-      ["state.read", "deploy.context"],
-    );
+    assert.deepEqual(calls.map((c) => c.op).sort(), [
+      "deploy.context",
+      "state.read",
+    ]);
     calls.length = 0;
     assert.equal(
       await cli(["home"]),
       "Member · person · vault.example.invalid\nPersonal / Shared logins  Login vault  Available\n" +
-        expected,
+        [
+          "Personal / Build tools  APPROVAL  secret  Ask",
+          "Personal / Build tools  DIRECT  secret  Copy",
+          "Personal / Build tools  LOCKED  secret  View only",
+          "Personal / Build tools  PLAIN  value  Copy",
+          "Personal / Build tools  PROOF  secret  Passkey",
+          "Personal / Release  ONE  secret  Ask",
+        ].join("\n"),
     );
-    assert.deepEqual(
-      calls.map((c) => c.op),
-      ["state.read", "deploy.context"],
+    assert.deepEqual(calls.map((c) => c.op).sort(), [
+      "deploy.context",
+      "state.read",
+    ]);
+    assert.equal(await cli(["access"]), "Personal / Design  View only");
+    assert.equal(await cli(["values"]), "Personal / Build tools  PLAIN  Copy");
+    assert(
+      !calls.some((c) => c.op === "values.read" || c.op === "secrets.read"),
     );
+    assert.equal(await cli(["value", "Build tools", "PLAIN"]), "Demo City");
+    await cli(["value", "Build tools", "DIRECT"], [], true);
+    assert.equal(calls.filter((c) => c.op === "values.read").length, 1);
+    assert.equal(
+      await cli(["add-item", "value"], ["1", "HOME_CITY", "Test City"]),
+      "Item saved.",
+    );
+    assert.equal(
+      await cli(["value", "Shared logins", "HOME_CITY"]),
+      "Test City",
+    );
+    await cli(["add-item", "value"], ["1", "HOME_CITY", "wrong"], true);
+    await cli(["add-item", "secret"], ["1", "KITPASS_RESTORE", "wrong"], true);
+    assert.equal(values.get("HOME_CITY"), "Test City");
+    assert.equal(
+      await cli(
+        ["update-item", "Shared logins", "HOME_CITY"],
+        ["River", "Valley"],
+      ),
+      "Item saved.",
+    );
+    assert.equal(values.get("HOME_CITY"), "River\nValley");
+    await cli(["delete-item", "Shared logins", "HOME_CITY"], ["delete"]);
+    assert.equal(values.size, 0);
+    await cli(["add-item", "secret"], ["1", "CUSTOM", "demo-secret"]);
+    assert.equal(secrets.get("CUSTOM"), "demo-secret");
+    await cli(["delete-item", "Shared logins", "CUSTOM"], ["delete"]);
+    assert.equal(secrets.size, 0);
     state.members[0].verifier = "machine";
     assert.match(await cli(["home", "--passkey"], [], true), /personal Kitshn/);
     state.members[0].verifier = "person";
@@ -348,7 +427,6 @@ try {
       await cli(["secret", "tools", "LOCKED"], [], true),
       /View only/,
     );
-    assert.match(await cli(["secret", "tools", "PROOF"], [], true), /passkey/);
     assert.equal(
       await cli(["wire-request", "tools", "LOCKED"]),
       'Please grant Kitshn Member member an approval Wire at control level for secrets.read.LOCKED only on "Personal / Build tools".',
@@ -378,6 +456,15 @@ try {
     );
     assert(!approved);
     assert.equal(calls.filter((c) => c.op === "secrets.read").length, 3);
+    const reused = calls.length;
+    assert.equal(
+      await cli(["secret", "tools", "PROOF"]),
+      "synthetic-login-value",
+    );
+    assert.deepEqual(
+      calls.slice(reused + 2).map((c) => c.path),
+      ["/op/passkey/state.read", "/op/passkey/secrets.read"],
+    );
     assert.equal(
       await cli(["secret", "tools", "PROOF", "--passkey"]),
       "synthetic-login-value",
@@ -400,12 +487,67 @@ try {
       );
       assert.equal(calls.at(-1).op, "secrets.list");
       narrow.grants = [makeGrant([pattern], { needsPasskey: true })];
-      assert.match(await cli(["secrets"]), /Personal \/ Narrow  —  Passkey/);
-      assert.equal(calls.at(-1).op, "deploy.context");
+      assert.match(await cli(["access"]), /Personal \/ Narrow  Passkey/);
+      assert.deepEqual(
+        calls
+          .slice(-2)
+          .map((c) => c.op)
+          .sort(),
+        ["deploy.context", "state.read"],
+      );
     }
     narrow.grants = [makeGrant(["secrets.list", "values.read.HIDDEN"])];
     await cli(["secrets"]);
-    assert.equal(calls.at(-1).op, "deploy.context");
+    assert.deepEqual(
+      calls
+        .slice(-2)
+        .map((c) => c.op)
+        .sort(),
+      ["deploy.context", "state.read"],
+    );
+    narrow.grants = [makeGrant(["secrets.read.*", "values.read.*"])];
+    assert.match(await cli(["access"]), /Personal \/ Narrow  Load names/);
+    assert.deepEqual(
+      calls
+        .slice(-2)
+        .map((c) => c.op)
+        .sort(),
+      ["deploy.context", "state.read"],
+    );
+    assert.equal(
+      await cli(["access", "Narrow"]),
+      "LIMITED  secret  Copy\nPLAIN  value  Copy",
+    );
+    refuseNarrow = true;
+    assert.match(
+      await cli(["access", "Narrow"], [], true),
+      /Could not list Narrow/,
+    );
+    refuseNarrow = false;
+    const named = calls.length;
+    assert.equal(await cli(["value", "Narrow", "PLAIN"]), "Sample");
+    assert(!calls.slice(named).some((c) => c.op === "secrets.list"));
+    for (const pair of [
+      ["secrets.read.PLAIN", "values.read.PLAIN"],
+      ["values.read.PLAIN", "secrets.read.PLAIN"],
+    ]) {
+      narrow.grants = [makeGrant(pair)];
+      assert.doesNotMatch(await cli(["home"]), /Narrow  PLAIN/);
+      assert.equal(await cli(["access", "Narrow"]), "PLAIN  value  Copy");
+    }
+    narrow.grants = [
+      makeGrant(["secrets.read.LIMITED"]),
+      makeGrant(["secrets.list"], { needsPasskey: true }),
+    ];
+    assert.match(await cli(["access"]), /Narrow  Passkey/);
+    narrow.grants = [makeGrant(["secrets.list", "secrets.read.STALE"])];
+    emptyNarrow = true;
+    assert.equal(await cli(["secrets"]), expected);
+    emptyNarrow = false;
+    narrow.grants = [makeGrant(["secrets.read.*"])];
+    refuseNarrow = true;
+    assert.equal(await cli(["secrets"]), expected);
+    refuseNarrow = false;
     state.cards.pop();
     state.members.push({ kind: "set", id: "empty", memberIds: [] });
     toolsCard.grants.push(
@@ -465,6 +607,26 @@ try {
     state.members.splice(-2);
     state.rooms.pop();
     state.rooms[0].wires = [owner];
+    const beforeRooms = calls.length;
+    owner.needsPasskey = true;
+    const priorCards = state.cards;
+    state.cards = [];
+    assert.deepEqual(await picker({ action: "rooms", strong: false }), {
+      rooms: [],
+      protectedRooms: true,
+    });
+    const protectedPicker = await picker({ action: "rooms", strong: true });
+    assert.equal(protectedPicker.protectedRooms, false);
+    assert.deepEqual(
+      protectedPicker.rooms.map((r) => r.name),
+      ["Personal"],
+    );
+    assert.deepEqual(
+      calls.splice(beforeRooms).map((c) => c.path),
+      ["/op/state.read", "/op/passkey/state.read"],
+    );
+    state.cards = priorCards;
+    owner.needsPasskey = false;
     const { rooms } = await picker({ action: "rooms" });
     const create = {
       action: "create-vault",
@@ -606,6 +768,12 @@ try {
     store.grants.pop();
     previewOverride = true;
     assert.match(await cli(["list"], [], true), /preview/);
+    const beforePreview = calls.length;
+    assert.match(await cli(["get", id], [], true), /preview/);
+    assert.deepEqual(
+      calls.slice(beforePreview).map((c) => c.op),
+      ["state.read", "secrets.list"],
+    );
     previewOverride = false;
     store.capabilities.values_meta.config.keys = {
       [id]: { allowInPreviews: true },
@@ -736,6 +904,35 @@ exec '${executable}' "$@"
     [result.key],
   );
   assert.match(limited.entries[0].state, /approval/);
+  const first = limited.entries[0];
+  assert.equal(first.reference, result.reference);
+  assert.equal(
+    first.label,
+    "Shared logins · Ask approver · " + result.reference,
+  );
+  const second = "KITPASS_" + "1".repeat(32);
+  const reads = calls.length;
+  store.grants.push({
+    ...wire,
+    leafId: "friend",
+    wireId: "another",
+    on: "card:shared",
+    name: "friend",
+    ops: ["secrets.read." + second],
+  });
+  const both = JSON.parse(await cli(["shares"])).entries;
+  assert.equal(both.length, 2);
+  assert.notEqual(both[1].label, first.label);
+  assert(!both[1].label.includes(second));
+  const original = store.grants.splice(-2, 1)[0];
+  const remaining = JSON.parse(await cli(["shares"])).entries;
+  assert.deepEqual(
+    remaining.map((e) => e.label),
+    [both[1].label],
+  );
+  assert(calls.slice(reads).every((c) => c.op === "state.read"));
+  store.grants.pop();
+  store.grants.push(original);
   assert.match(await cli(["shared", result.key], [], true), /approval/);
   store.grants.pop();
   state.viewer.memberId = "member";
@@ -777,6 +974,10 @@ exec '${executable}' "$@"
   assert(!(await cli(["shares"])).includes("synthetic-login-value"));
   if (["darwin", "linux"].includes(process.platform)) {
     const id = "a".repeat(32);
+    const linkStatus = async () =>
+      JSON.parse(
+        await cli(["--desktop"], [JSON.stringify({ action: "chrome-status" })]),
+      ).chrome;
     let registered = id;
     await cli(["chrome", id]);
     const host = async (input, extension = id) => {
@@ -805,10 +1006,25 @@ exec '${executable}' "$@"
       await cli(["chrome", id, "--secrets"]);
       assert.deepEqual(await host({ action: "vault.status" }), {
         secrets: true,
+        values: false,
         passkey: false,
       });
       const discover = await host({ action: "vault.home" });
       assert.equal(discover.home.vaults.length, 0);
+      assert(!discover.home.catalog.entries.some((e) => e.kind === "value"));
+      assert(
+        (
+          await host({
+            action: "vault.secret",
+            kind: "value",
+            scope: discover.home.catalog.scope,
+            secretKey: "PLAIN",
+            access: "Copy",
+            cardId: "tools",
+          })
+        ).error,
+      );
+      assert((await host({ action: "vault.add-item", kind: "value" })).error);
       assert(discover.home.catalog.entries.some((e) => e.key === "APPROVAL"));
       assert((await host({ action: "vault.open" })).error);
       assert.equal(
@@ -833,6 +1049,9 @@ exec '${executable}' "$@"
       );
       deny = false;
       env.KITPASS_CONFIG_DIR = root;
+      const changedLink = await host({ action: "vault.home" });
+      assert.match(changedLink.error, /Link this extension again/);
+      assert(!changedLink.lock && !changedLink.home);
       assert.match(
         (await host({ action: "vault.catalog" })).error,
         /Link this extension again/,
@@ -875,6 +1094,11 @@ exec '${executable}' "$@"
       assert((await host(request)).lock);
       request.scope = catalog.scope;
       assert.equal((await host(request)).copy, "synthetic-login-value");
+      assert.equal(
+        calls.at(-1).path,
+        "/op/secrets.read",
+        "A saved vault preference stays local to the vault",
+      );
       const timedRequest = { ...request, secretKey: "APPROVAL", access: "Ask" };
       toolsCard.grants.push(
         makeGrant(["secrets.read.APPROVAL"], { endsAt: Date.now() + 60000 }),
@@ -883,14 +1107,89 @@ exec '${executable}' "$@"
       assert.equal((await host(timedRequest)).copy, "synthetic-login-value");
       assert(!approved);
       toolsCard.grants.pop();
-      assert((await host({ ...timedRequest, access: "Copy" })).lock);
+      const expiredGrant = await host({ ...timedRequest, access: "Copy" });
+      assert(expiredGrant.error && !expiredGrant.lock && !expiredGrant.copy);
       state.zone = "new.example.invalid";
       assert((await host(request)).lock);
       state.zone = "vault.example.invalid";
       state.viewer.memberId = "friend";
       assert((await host(request)).lock);
       state.viewer.memberId = "member";
-      assert((await host({ ...request, secretKey: "LOCKED" })).lock);
+      const staleKey = await host({ ...request, secretKey: "LOCKED" });
+      assert(staleKey.error && !staleKey.lock && !staleKey.copy);
+      const fields = {
+        action: "vault.form-values",
+        scope: catalog.scope,
+        cardId: "tools",
+        keys: ["PLAIN"],
+      };
+      assert(
+        (await host(fields)).error,
+        "A secrets-only link cannot fill ordinary fields",
+      );
+      const legacy = JSON.parse(
+        await cli(
+          ["--desktop"],
+          [
+            JSON.stringify({
+              action: "chrome-link",
+              id,
+              strong: true,
+              revision: (await linkStatus()).revision,
+            }),
+          ],
+        ),
+      );
+      assert(
+        legacy.chrome.secrets && !legacy.chrome.values,
+        "An older desktop cannot opt in to values",
+      );
+      assert((await host(fields)).error);
+      const updateLink = async (extension) =>
+        JSON.parse(
+          await cli(
+            ["--desktop"],
+            [
+              JSON.stringify({
+                action: "chrome-link",
+                id: extension,
+                revision: legacy.chrome.revision,
+                items: true,
+                updateLink: true,
+              }),
+            ],
+          ),
+        );
+      assert.match((await updateLink("b".repeat(32))).error, /link changed/);
+      assert((await host(fields)).error);
+      const updatedLink = await updateLink(legacy.chrome.extension);
+      assert.equal(updatedLink.chrome.extension, id);
+      assert.equal(updatedLink.chrome.values, true);
+      assert.match((await updateLink(id)).error, /link changed/);
+      const selected = calls.length;
+      assert.deepEqual((await host(fields)).values, ["Demo City"]);
+      assert.deepEqual(
+        calls.slice(selected).map((c) => c.op),
+        ["state.read", "values.read"],
+      );
+      const invalid = calls.length;
+      for (const keys of [
+        [],
+        ["PLAIN", "DIRECT"],
+        ["PLAIN", "PLAIN"],
+        ["KITPASS_RESTORE"],
+        ["APPROVAL"],
+      ]) {
+        const result = await host({ ...fields, keys });
+        assert(result.error && !result.values);
+      }
+      state.viewer.memberId = "friend";
+      assert((await host(fields)).error);
+      state.viewer.memberId = "member";
+      state.pauseMode = "pause";
+      assert((await host(fields)).error);
+      state.pauseMode = "off";
+      assert(calls.slice(invalid).every((c) => c.op === "state.read"));
       await cli(["chrome", id]);
       state.zone = "another.example.invalid";
       assert((await host({ action: "list", stamp })).lock);
@@ -901,11 +1200,11 @@ exec '${executable}' "$@"
       assert((await host({ action: "read", key: result.key, stamp })).lock);
       state.pauseMode = "off";
     }
-    assert(
-      (await host({ action: "list", stamp })).entries.some(
-        (e) => e.key === result.key,
-      ),
+    const listedLogin = (await host({ action: "list", stamp })).entries.find(
+      (e) => e.key === result.key,
     );
+    assert(listedLogin);
+    if (managed) assert.equal(listedLogin.label, "Doc site");
     assert.equal(
       (await host({ action: "read", key: result.key, stamp })).item.password,
       "synthetic-login-value",
@@ -962,6 +1261,38 @@ exec '${executable}' "$@"
       );
       store.grants.pop();
       state.viewer.memberId = "member";
+      await cli(["connect", "shared"]);
+      const ordinaryStart = calls.length;
+      store.grants[0].needsPasskey = true;
+      store.grants.push(
+        makeGrant(["secrets.read." + result.key], { needsPasskey: false }),
+      );
+      const recipient = await host({ action: "vault.open" });
+      assert.equal(recipient.owner, false);
+      const upgraded = await host({
+        action: "vault.home",
+        strong: true,
+        scope: recipient.scope,
+      });
+      assert.equal(upgraded.home.vaults[0].owner, true);
+      assert.equal(upgraded.home.resumeVault, false);
+      assert.equal(
+        (await host({ action: "vault.open", strong: true })).owner,
+        true,
+      );
+      store.grants.pop();
+      store.grants[0].needsPasskey = false;
+      assert.deepEqual(
+        calls.splice(ordinaryStart).map((c) => c.path),
+        [
+          "/op/state.read",
+          "/op/passkey/state.read",
+          "/op/passkey/state.read",
+          "/op/passkey/secrets.list",
+          "/op/passkey/secrets.inject",
+        ],
+      );
+      await cli(["connect", "shared", "--passkey"]);
     }
     if (process.env.KITPASS_CHROME) {
       const ext = join(process.cwd(), "dist", "extension");
@@ -992,6 +1323,16 @@ exec '${executable}' "$@"
           await welcome.goto(
             "chrome-extension://" + extensionId + "/index.html?full",
           );
+          const manual = welcome.getByText("Need a link ID?");
+          await manual.waitFor({ timeout: 6000 });
+          assert.equal(await welcome.getByRole("alert").count(), 0);
+          assert(!(await welcome.getByText("Copy link ID").isVisible()));
+          if (process.env.KITPASS_SHOTS)
+            await welcome.screenshot({
+              path: join(process.env.KITPASS_SHOTS, "chrome-welcome.png"),
+              fullPage: true,
+            });
+          await manual.click();
           await welcome.getByText("Copy link ID").waitFor({ timeout: 6000 });
           assert.equal(await welcome.locator("code").innerText(), extensionId);
           assert(
@@ -1004,6 +1345,24 @@ exec '${executable}' "$@"
               path: join(process.env.KITPASS_SHOTS, "chrome-link.png"),
               fullPage: true,
             });
+          const retry = welcome.getByRole("button", { name: "Try again" });
+          await retry.click();
+          const alert = welcome.getByRole("alert");
+          await alert.waitFor({ timeout: 6000 });
+          assert.match(await alert.innerText(), /Check the Chrome link/);
+          if (!(await welcome.locator("details").evaluate((d) => d.open)))
+            await manual.click();
+          const buttonBox = await retry.boundingBox();
+          const errorBox = await alert.boundingBox();
+          assert(
+            buttonBox.y + buttonBox.height <= errorBox.y,
+            "Link feedback must leave Try again visible",
+          );
+          if (process.env.KITPASS_SHOTS)
+            await welcome.screenshot({
+              path: join(process.env.KITPASS_SHOTS, "chrome-retry.png"),
+              fullPage: true,
+            });
           await welcome.close();
           const link = JSON.parse(
             await cli(
@@ -1012,7 +1371,8 @@ exec '${executable}' "$@"
                 JSON.stringify({
                   action: "chrome-link",
                   id: extensionId,
-                  strong: true,
+                  revision: (await linkStatus()).revision,
+                  items: true,
                 }),
               ],
             ),
@@ -1020,6 +1380,7 @@ exec '${executable}' "$@"
           assert(
             link.chrome.current &&
               link.chrome.secrets &&
+              link.chrome.values &&
               link.chrome.extension === extensionId,
           );
         } else await cli(["chrome", extensionId]);
@@ -1083,15 +1444,137 @@ exec '${executable}' "$@"
                 path: join(process.env.KITPASS_SHOTS, name + ".png"),
               });
           };
-          const launch = calls.length;
+          // An ordinary vault and an unrelated protected value can coexist.
+          await cli(["connect", "shared"]);
+          const prior = calls.length;
+          const plain = toolsCard.grants[1];
+          toolsCard.grants[1] = makeGrant([
+            "secrets.list",
+            "secrets.read.DIRECT",
+          ]);
+          toolsCard.grants.push(
+            makeGrant(["values.read.PLAIN"], { needsPasskey: true }),
+          );
+          const finderUrl =
+            "chrome-extension://" + extensionId + "/index.html?full";
+          await full.goto(finderUrl);
+          await wait("Open vault");
+          await full.getByRole("searchbox").fill("PLAIN");
+          await click("Use passkey");
+          await wait("Copy value");
+          assert(!calls.slice(prior).some((c) => c.op === "values.read"));
+          await full.getByRole("searchbox").press("Escape");
+          await click("Open vault");
+          await wait("Doc site");
+          assert.deepEqual(
+            calls.slice(-3).map((c) => c.path),
+            ["/op/state.read", "/op/secrets.list", "/op/secrets.inject"],
+          );
+          await click("All items");
+          await wait("Manage logins");
+          const readSession = () =>
+            worker.evaluate(
+              async () => (await chrome.storage.session.get("session")).session,
+            );
+          const ordinarySession = await readSession();
+          assert.equal(ordinarySession.view.passkey, false);
+          assert.equal(ordinarySession.catalogProof, true);
+          const proofPage = await ctx.newPage();
+          await proofPage.route(url + "/ordinary", (route) =>
+            route.fulfill({
+              contentType: "text/html",
+              body: '<input autocomplete="address-level2">',
+            }),
+          );
+          await proofPage.goto(url + "/ordinary");
+          await proofPage.focus("input");
+          const proofBrowser = await ctx.browser().newBrowserCDPSession();
+          const proofTarget = (
+            await proofBrowser.send("Target.getTargets", {
+              filter: [{ type: "tab" }, { exclude: true }],
+            })
+          ).targetInfos.find((t) => t.url === proofPage.url());
+          await proofBrowser.send("Extensions.triggerAction", {
+            id: extensionId,
+            targetId: proofTarget.targetId,
+          });
+          await full.waitForFunction(() => {
+            const p = chrome.extension.getViews({ type: "popup" })[0];
+            return (
+              p?.document.querySelector(".token.login") &&
+              p.document.body.innerText.includes("Fill field")
+            );
+          });
+          assert.deepEqual(
+            calls
+              .slice(-2)
+              .map((c) => c.path)
+              .sort(),
+            ["/op/passkey/deploy.context", "/op/passkey/state.read"],
+          );
+          await full.evaluate(() =>
+            chrome.extension.getViews({ type: "popup" })[0].close(),
+          );
+          await proofBrowser.detach();
+          await proofPage.close();
           writeFileSync(join(root, "proof-expired"), "");
+          await full.reload();
+          await wait("Manage logins");
+          const expiredSession = await readSession();
+          assert.equal(expiredSession.catalogProof, false);
+          assert.equal(expiredSession.view.passkey, false);
+          assert(
+            !calls
+              .splice(prior)
+              .some((c) => c.op === "values.read" || c.op === "secrets.read"),
+          );
+          toolsCard.grants.pop();
+          toolsCard.grants[1] = plain;
+          await cli(["connect", "shared", "--passkey"]);
+          writeFileSync(join(root, "proof-expired"), "");
+          await full.goto(
+            "chrome-extension://" + extensionId + "/index.html?full&confirm",
+          );
+          await wait("Confirm with a passkey");
+          assert(!full.url().includes("confirm"));
+          await click("Back");
+          await wait("APPROVAL");
+          const ordinary = calls.length;
+          await full.reload();
+          await wait("APPROVAL");
+          assert.deepEqual(
+            calls
+              .slice(ordinary)
+              .map((c) => c.path)
+              .sort(),
+            ["/op/deploy.context", "/op/state.read"],
+          );
+          const launch = calls.length;
+          delayDiscovery = Promise.withResolvers();
           await full.goto(
             "chrome-extension://" + extensionId + "/index.html?full",
           );
+          const filter = full.getByRole("searchbox");
+          try {
+            await filter.fill("app build");
+            assert.equal(
+              await full.locator(".finder-results").getAttribute("aria-busy"),
+              "true",
+            );
+          } finally {
+            delayDiscovery.resolve();
+            delayDiscovery = undefined;
+          }
           await wait("APPROVAL");
+          assert.equal(await filter.inputValue(), "app build");
+          assert.equal(await full.locator(".secret-row").count(), 1);
+          await filter.press("Escape");
           assert.deepEqual(
-            calls.slice(launch).map((c) => c.op),
-            ["state.read", "deploy.context"],
+            calls
+              .slice(launch)
+              .map((c) => c.op)
+              .sort(),
+            ["deploy.context", "state.read"],
           );
           assert.equal(await full.getByText("Sign in with Kitshn").count(), 0);
           await shot("managed-gate");
@@ -1123,11 +1606,15 @@ exec '${executable}' "$@"
             }),
           );
           const catalogStart = calls.length;
-          await click("Refresh secrets");
+          await click("Refresh items");
+          await full.locator(".finder-results[aria-busy=false]").waitFor();
           await wait("APPROVAL");
           assert.deepEqual(
-            calls.slice(catalogStart).map((c) => c.op),
-            ["state.read", "deploy.context"],
+            calls
+              .slice(catalogStart)
+              .map((c) => c.op)
+              .sort(),
+            ["deploy.context", "state.read"],
           );
           await shot("catalog");
           await full.setViewportSize({ width: 390, height: 580 });
@@ -1136,7 +1623,130 @@ exec '${executable}' "$@"
             await full.evaluate(() => document.body.scrollWidth <= innerWidth),
           );
           await full.setViewportSize({ width: 1280, height: 800 });
-          const filter = full.getByRole("searchbox");
+          // Reordering or deleting rows cannot move Enter to another value.
+          const refreshItems = async () => {
+            await click("Refresh items");
+            await full.locator(".finder-results[aria-busy=false]").waitFor();
+          };
+          await click("Values");
+          values.set("TOWN", "Town");
+          await refreshItems();
+          await filter.press("ArrowDown");
+          assert.equal(
+            await full.locator(".chosen strong").innerText(),
+            "TOWN",
+          );
+          values.set("COUNTY", "County");
+          await refreshItems();
+          assert.equal(
+            await full.locator(".chosen strong").innerText(),
+            "TOWN",
+          );
+          values.delete("TOWN");
+          await refreshItems();
+          assert.equal(await full.locator(".chosen").count(), 0);
+          await filter.press("Enter");
+          assert.equal(
+            await full.locator(".finder-results").getAttribute("aria-busy"),
+            "false",
+          );
+          await filter.press("ArrowDown");
+          assert.equal(
+            await full.locator(".chosen strong").innerText(),
+            "PLAIN",
+          );
+          values.delete("COUNTY");
+          await click("Access");
+          await wait("Design");
+          assert.equal(await full.locator(".secret-row").count(), 1);
+          assert.equal(await full.getByText("HIDDEN_NAME").count(), 0);
+          const position = state.cards.indexOf(hidden);
+          assert(position >= 0);
+          state.cards.splice(position, 1);
+          await refreshItems();
+          await full
+            .getByRole("button", { name: "All", exact: true, pressed: true })
+            .waitFor();
+          assert.equal(await full.locator(".chosen").count(), 0);
+          const missing = calls.length;
+          await filter.press("Enter");
+          assert.equal(
+            await full.locator(".finder-results").getAttribute("aria-busy"),
+            "false",
+          );
+          assert.equal(calls.length, missing);
+          state.cards.splice(position, 0, hidden);
+          await refreshItems();
+          await click("Access");
+          state.cards.push({
+            ...toolsCard,
+            id: "narrow",
+            name: "Narrow",
+            grants: [makeGrant(["values.read.*", "secrets.read.*"])],
+          });
+          const beforeLoad = calls.length;
+          await click("Refresh items");
+          await wait("Load names");
+          assert(!calls.slice(beforeLoad).some((c) => c.op === "secrets.list"));
+          refuseNarrow = true;
+          await click("Load names");
+          await wait("Could not list Narrow");
+          await filter.fill("DIRECT");
+          assert.equal(await full.locator(".secret-row").count(), 1);
+          await click("Access");
+          refuseNarrow = false;
+          await click("Load names");
+          await wait("LIMITED");
+          assert.equal(await filter.inputValue(), "Narrow");
+          assert.equal(await full.locator(".secret-row").count(), 2);
+          assert.equal(
+            await full.getByText("demo-plain-must-not-appear").count(),
+            0,
+          );
+          assert.equal(
+            calls.slice(beforeLoad).filter((c) => c.op === "secrets.list")
+              .length,
+            2,
+          );
+          state.cards.pop();
+          await click("Secrets");
+          await click("New item");
+          await wait("New item");
+          await full.getByLabel("Key name").fill("HOME_CITY");
+          await click("Value");
+          await full.getByLabel("Plain value").fill("Demo Town");
+          await click("Secret");
+          assert.equal(await full.getByLabel("Sealed secret").inputValue(), "");
+          await click("Value");
+          await full.getByLabel("Plain value").fill("Demo Town");
+          await shot("new-value");
+          await click("Save item");
+          await wait("Item saved");
+          assert.equal(values.get("HOME_CITY"), "Demo Town");
+          assert.equal(
+            await full
+              .getByRole("button", { name: "Values", exact: true })
+              .getAttribute("aria-pressed"),
+            "true",
+          );
+          assert.equal(
+            await full.locator(".chosen strong").innerText(),
+            "HOME_CITY",
+          );
+          await click("Edit HOME_CITY");
+          assert.equal(await full.getByLabel("Plain value").inputValue(), "");
+          await full
+            .getByLabel("Plain value")
+            .fill("Demo Village\nExample Road");
+          await click("Replace content");
+          await wait("Item saved");
+          assert.equal(values.get("HOME_CITY"), "Demo Village\nExample Road");
+          await click("Edit HOME_CITY");
+          await click("Delete");
+          await click("Confirm delete");
+          await wait("Item deleted");
+          assert(!values.has("HOME_CITY"));
+          await click("All");
           await filter.fill("LOCKED");
           assert.equal(await full.locator(".secret-row").count(), 1);
           await click("Copy request");
@@ -1146,6 +1756,11 @@ exec '${executable}' "$@"
             !calls.slice(catalogStart).some((c) => c.op === "secrets.read"),
           );
           await filter.fill("APPROVAL");
+          await filter.press("Shift+Enter");
+          assert.equal(
+            await full.locator(".finder-results").getAttribute("aria-busy"),
+            "false",
+          );
           await click("Request & copy");
           await wait("Waiting for Kitshn approval");
           await shot("catalog-ask");
@@ -1165,13 +1780,45 @@ exec '${executable}' "$@"
             ),
           );
           state.pauseMode = "pause";
-          await click("Refresh secrets");
+          await click("Refresh items");
           await wait("Kitshn is paused");
           assert.equal(await full.locator(".secret-row").count(), 0);
           state.pauseMode = "off";
           await click("Try again");
+          await wait("APPROVAL");
+          const earlier = await ctx.newPage();
+          earlier.setDefaultTimeout(15000);
+          await earlier.goto(finderUrl);
+          await earlier.getByText("APPROVAL", { exact: true }).waitFor();
+          assert.equal(
+            await earlier.getByText("Doc site", { exact: true }).count(),
+            0,
+          );
+          await full.bringToFront();
           await click("Use passkey");
           await wait("Doc site");
+          const refreshEarlier = () =>
+            earlier.getByRole("button", { name: "Refresh items" }).click();
+          await refreshEarlier();
+          await earlier.getByText("Doc site", { exact: true }).waitFor();
+          assert.equal((await readSession()).view.items.length, 1);
+          await earlier
+            .getByRole("button", { name: "Logins", exact: true })
+            .click();
+          await earlier
+            .getByRole("button", { name: "New login", exact: true })
+            .click();
+          await earlier.getByRole("heading", { name: "New login" }).waitFor();
+          await earlier.keyboard.press("Escape");
+          await earlier.getByRole("button", { name: "All items" }).click();
+          await earlier.getByRole("button", { name: "New item" }).click();
+          await earlier
+            .getByRole("button", { name: "Login", exact: true })
+            .click();
+          await earlier.getByRole("heading", { name: "New login" }).waitFor();
+          await earlier.keyboard.press("Escape");
+          await earlier.getByRole("button", { name: "All items" }).click();
+          await earlier.getByText("Doc site", { exact: true }).waitFor();
           assert.equal(await full.locator("input[type=password]").count(), 0);
           const nativeView = await host({ action: "vault.open" }, extensionId);
           assert(
@@ -1180,6 +1827,20 @@ exec '${executable}' "$@"
               !("password" in nativeView.items[0]),
           );
           assert(!JSON.stringify(nativeView).includes("synthetic-login-value"));
+          previewOverride = true;
+          const blocked = await host(
+            {
+              action: "vault.use-login",
+              scope: nativeView.scope,
+              key: result.key,
+              account: nativeView.items[0],
+            },
+            extensionId,
+          );
+          assert(
+            blocked.lock && !blocked.item && blocked.error.includes("preview"),
+          );
+          previewOverride = false;
           const focus = calls.length;
           assert.equal(
             (
@@ -1233,15 +1894,60 @@ exec '${executable}' "$@"
             csv,
             [
               "name,url,username,password,note",
-              "Test login," + url + ",person,fixture-value,",
+              "Doc Test login," + url + ",person,fixture-value,",
               "Duplicate," + url + ",person,ignored,",
               "Bad,file:///bad,user,ignored,",
             ].join("\n"),
           );
           await full.locator("input[type=file]").setInputFiles(csv);
           await wait("1 new · 0 changed");
-          await click("Confirm import");
-          await wait("Test login");
+          const opener = await ctx.newPage();
+          opener.setDefaultTimeout(15000);
+          await opener.goto(finderUrl);
+          await opener.getByText("Doc site", { exact: true }).waitFor();
+          const openingVault = {
+            ...Promise.withResolvers(),
+            started: Promise.withResolvers(),
+          };
+          delayOpen = openingVault;
+          const slow = {
+            ...Promise.withResolvers(),
+            remaining: 2,
+            started: Promise.withResolvers(),
+          };
+          let slowTimer;
+          try {
+            await opener.getByRole("button", { name: "Manage logins" }).click();
+            const timeout = new Promise((_, reject) => {
+              slowTimer = setTimeout(
+                () =>
+                  reject(Error("A concurrent view did not request the vault.")),
+                10000,
+              );
+            });
+            await Promise.race([openingVault.started.promise, timeout]);
+            delayDiscovery = slow;
+            await refreshEarlier();
+            await Promise.race([slow.started.promise, timeout]);
+            delayDiscovery = undefined;
+            await click("Confirm import");
+            await wait("Test login");
+          } finally {
+            clearTimeout(slowTimer);
+            delayOpen = undefined;
+            delayDiscovery = undefined;
+            openingVault.resolve();
+            slow.resolve();
+          }
+          await opener
+            .locator(".entryMain")
+            .filter({ hasText: "Doc Test login" })
+            .waitFor();
+          assert.equal(await opener.locator(".entryMain").count(), 2);
+          await earlier.getByText("Doc Test login", { exact: true }).waitFor();
+          assert.equal((await readSession()).view.items.length, 2);
+          await opener.close();
+          await earlier.close();
           const stale = await host(
             {
               action: "vault.detail",
@@ -1252,13 +1958,24 @@ exec '${executable}' "$@"
           );
           assert(stale.error && stale.lock && !stale.item);
           const page = await ctx.newPage();
-          await page.route(url + "/login", (route) =>
+          values.set("EMAIL", "person@example.invalid");
+          values.set("POSTAL_CODE", "90210");
+          values.set("FIRST_NAME", "Robin");
+          values.set("LAST_NAME", "Lee");
+          values.set("COUNTRY_CODE", "CA");
+          await page.route(url + "/details", (route) =>
             route.fulfill({
               contentType: "text/html",
-              body: '<form method="post"><input autocomplete="username"><input type="password"></form>',
+              body: '<form method="post"><input autocomplete="username"><input type="password"></form><form method="post"><input id="city" autocomplete="address-level2"><input type="email" id="mail" autocomplete="email"><input id="zip" autocomplete="postal-code"><input id="first" autocomplete="given-name"><input id="last" autocomplete="family-name" value="Keep"><select id="country" autocomplete="country"><option value="">Choose a country</option><option value="US">United States</option><option value="CA">Canada</option></select></form>',
             }),
           );
-          await page.goto(url + "/login");
+          await page.goto(url + "/details");
+          await page.evaluate(() =>
+            document.addEventListener("submit", (event) => {
+              event.preventDefault();
+              window.submitted = true;
+            }),
+          );
           await page.bringToFront();
           const browserSession = await ctx.browser().newBrowserCDPSession();
           const { targetInfos } = await browserSession.send(
@@ -1267,6 +1984,8 @@ exec '${executable}' "$@"
           );
           const targetInfo = targetInfos.find((t) => t.url === page.url());
           assert(targetInfo);
+          const opening = calls.length;
+          await page.focus("#city");
           await browserSession.send("Extensions.triggerAction", {
             id: extensionId,
             targetId: targetInfo.targetId,
@@ -1274,22 +1993,275 @@ exec '${executable}' "$@"
           await full.waitForFunction(() =>
             chrome.extension
               .getViews({ type: "popup" })[0]
-              ?.document.querySelector(".shell"),
+              ?.document.querySelector(".finder .token.login"),
           );
-          await full.evaluate(() =>
-            [
-              ...chrome.extension
+          assert.deepEqual(
+            calls
+              .slice(opening)
+              .map((c) => c.op)
+              .sort(),
+            ["deploy.context", "state.read"],
+          );
+          const metadata = await worker.evaluate(
+            async () =>
+              (await chrome.storage.session.get("session")).session.view,
+          );
+          assert.equal(metadata.items.length, 2);
+          assert.deepEqual(Object.keys(metadata).sort(), [
+            "items",
+            "owner",
+            "passkey",
+            "scope",
+          ]);
+          assert(metadata.items.every((i) => !i.note && !("password" in i)));
+          assert(!JSON.stringify(metadata).includes("private note"));
+          const popupTarget = (
+            await browserSession.send("Target.getTargets")
+          ).targetInfos.find(
+            (t) =>
+              t.url === "chrome-extension://" + extensionId + "/index.html",
+          );
+          assert(popupTarget);
+          const { sessionId } = await browserSession.send(
+            "Target.attachToTarget",
+            { targetId: popupTarget.targetId },
+          );
+          let eventId = 0;
+          async function popupAction(label) {
+            const point = await full.evaluate((text) => {
+              const p = chrome.extension.getViews({ type: "popup" })[0];
+              const button = [...p.document.querySelectorAll("button")].find(
+                (b) => b.textContent === text,
+              );
+              if (
+                !button ||
+                button.disabled ||
+                p.document.body.scrollWidth > p.innerWidth
+              )
+                throw Error("Unavailable action or popup overflow: " + text);
+              button.scrollIntoView({ block: "center" });
+              const box = button.getBoundingClientRect();
+              return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+            }, label);
+            for (const type of ["mousePressed", "mouseReleased"])
+              await browserSession.send("Target.sendMessageToTarget", {
+                sessionId,
+                message: JSON.stringify({
+                  id: ++eventId,
+                  method: "Input.dispatchMouseEvent",
+                  params: { type, ...point, button: "left", clickCount: 1 },
+                }),
+              });
+          }
+          async function popupShot(name) {
+            if (!process.env.KITPASS_SHOTS) return;
+            const id = ++eventId;
+            const data = new Promise((resolve, reject) => {
+              const timer = setTimeout(
+                () => reject(Error("Popup screenshot timeout")),
+                3000,
+              );
+              function receive(event) {
+                if (event.sessionId !== sessionId) return;
+                const msg = JSON.parse(event.message);
+                if (msg.id !== id) return;
+                browserSession.off("Target.receivedMessageFromTarget", receive);
+                clearTimeout(timer);
+                resolve(msg.result.data);
+              }
+              browserSession.on("Target.receivedMessageFromTarget", receive);
+            });
+            await browserSession.send("Target.sendMessageToTarget", {
+              sessionId,
+              message: JSON.stringify({ id, method: "Page.captureScreenshot" }),
+            });
+            writeFileSync(
+              join(process.env.KITPASS_SHOTS, name + ".png"),
+              Buffer.from(await data, "base64"),
+            );
+          }
+          await full.waitForFunction(() => {
+            const p = chrome.extension.getViews({ type: "popup" })[0];
+            const footer = p?.document.querySelector(".finder footer");
+            return (
+              footer &&
+              footer.getBoundingClientRect().bottom <= p.innerHeight &&
+              p.document.querySelector(".finder-results").clientHeight >= 165
+            );
+          });
+          await popupShot("items-popup");
+          await full.evaluate(() => {
+            const p = chrome.extension.getViews({ type: "popup" })[0];
+            const doc = p.document;
+            const input = doc.querySelector('input[type="search"]');
+            const query = (s) => {
+              Object.getOwnPropertyDescriptor(
+                p.HTMLInputElement.prototype,
+                "value",
+              ).set.call(input, s);
+              input.dispatchEvent(new p.Event("input", { bubbles: true }));
+            };
+            query("doc");
+            if (
+              doc.querySelectorAll(".secret-row").length !== 2 ||
+              doc.querySelector(".chosen strong")?.textContent !==
+                "Doc Test login"
+            )
+              throw Error("The current site lost priority during search.");
+            query("");
+            doc.querySelector('[aria-label="New item"]').click();
+          });
+          await full.waitForFunction(() =>
+            chrome.extension
+              .getViews({ type: "popup" })[0]
+              ?.document.querySelector(".item-editor"),
+          );
+          assert(
+            await full.evaluate(
+              () =>
+                !chrome.extension
+                  .getViews({ type: "popup" })[0]
+                  .document.querySelector('[aria-label="Open full vault"]'),
+            ),
+          );
+          await popupAction("Cancel");
+          await full.waitForFunction(() =>
+            chrome.extension
+              .getViews({ type: "popup" })[0]
+              ?.document.querySelector('[aria-label="Open full vault"]'),
+          );
+          const filling = calls.length;
+          await popupAction("Fill field");
+          await full.waitForFunction(
+            () =>
+              chrome.extension
                 .getViews({ type: "popup" })[0]
-                .document.querySelectorAll("button"),
-            ]
-              .find((b) => b.textContent === "Fill")
-              .click(),
+                ?.document.querySelector(".notice,.error"),
+            undefined,
+            { timeout: 6000 },
           );
+          const status = await full.evaluate(
+            () =>
+              chrome.extension
+                .getViews({ type: "popup" })[0]
+                .document.querySelector(".notice,.error")?.textContent,
+          );
+          assert.match(status, /filled on/);
+          assert.equal(await page.locator("#city").inputValue(), "Demo City");
+          assert.deepEqual(
+            calls.slice(filling).map((c) => c.op),
+            ["state.read", "values.read"],
+          );
+          const reviewing = calls.length;
+          await popupAction("Review form");
+          await full.waitForFunction(() =>
+            chrome.extension
+              .getViews({ type: "popup" })[0]
+              ?.document.querySelector(".contact-review,.error"),
+          );
+          assert.deepEqual(
+            await full.evaluate(() => {
+              const doc = chrome.extension.getViews({ type: "popup" })[0]
+                .document;
+              const selectors = doc.querySelectorAll(
+                ".contact-review .choices select",
+              );
+              return Array.from(selectors, (s) => s.value);
+            }),
+            ["EMAIL", "POSTAL_CODE", "FIRST_NAME", "COUNTRY_CODE"],
+          );
+          assert.equal(
+            calls.length,
+            reviewing,
+            "Review must not read any values",
+          );
+          await popupShot("contact-review");
+          await full.evaluate(() => {
+            const p = chrome.extension.getViews({ type: "popup" })[0];
+            const doc = p.document;
+            const submit = doc
+              .querySelector(".contact-review .primary")
+              .getBoundingClientRect();
+            const choices = doc
+              .querySelector(".choices")
+              .getBoundingClientRect();
+            if (
+              submit.bottom > p.innerHeight ||
+              choices.bottom > submit.top ||
+              choices.height < 90 ||
+              doc.querySelector(".choices").scrollHeight >
+                doc.querySelector(".choices").clientHeight
+            )
+              throw Error("The contact fields overlap the submit button.");
+            if (
+              doc.body.innerText.includes("person@example.invalid") ||
+              doc.querySelector('[aria-label="Open full vault"]') ||
+              doc.querySelector('option[value="DIRECT"]')
+            )
+              throw Error("Unexpected content");
+            const skip = doc.querySelectorAll(
+              ".contact-review .choices select",
+            )[1];
+            skip.value = "";
+            skip.dispatchEvent(new p.Event("change", { bubbles: true }));
+          });
+          await popupAction("Fill 3 of 4 fields");
+          await full.waitForFunction(() =>
+            chrome.extension
+              .getViews({ type: "popup" })[0]
+              ?.document.querySelector(".notice,.error"),
+          );
+          assert.match(
+            await full.evaluate(
+              () =>
+                chrome.extension
+                  .getViews({ type: "popup" })[0]
+                  .document.querySelector(".notice,.error").textContent,
+            ),
+            /3 fields filled/,
+          );
+          assert.deepEqual(
+            await page
+              .locator("form:last-child input")
+              .evaluateAll((fields) => fields.map((i) => i.value)),
+            ["Demo City", "person@example.invalid", "", "Robin", "Keep"],
+          );
+          assert.equal(await page.locator("#country").inputValue(), "CA");
+          assert(!(await page.evaluate(() => window.submitted)));
+          assert.deepEqual(
+            calls
+              .slice(reviewing)
+              .map((c) => [c.op, c.key].filter(Boolean).join("."))
+              .sort(),
+            [
+              "state.read",
+              "values.read.COUNTRY_CODE",
+              "values.read.EMAIL",
+              "values.read.FIRST_NAME",
+            ],
+          );
+          const loginRead = calls.length;
+          await popupAction("Fill");
           await page.waitForFunction(
             () =>
               document.querySelector("input[type=password]").value ===
               "fixture-value",
           );
+          assert.deepEqual(
+            calls.slice(loginRead).map((c) => c.op),
+            ["state.read", "secrets.list", "secrets.read"],
+          );
+          console.log(
+            "Popup reused verified labels and filled one ordinary field, a contact form and one matching login",
+          );
+          for (const key of [
+            "EMAIL",
+            "POSTAL_CODE",
+            "FIRST_NAME",
+            "LAST_NAME",
+            "COUNTRY_CODE",
+          ])
+            values.delete(key);
           await full.evaluate(() =>
             chrome.extension.getViews({ type: "popup" })[0].close(),
           );
@@ -1321,6 +2293,40 @@ exec '${executable}' "$@"
           await click("Delete");
           await click("Confirm delete");
           await wait("Vault updated");
+          await click("Edit");
+          await wait("Edit login");
+          await full.locator("input[type=password]").fill("unsaved draft");
+          const epoch = await full.evaluate(async () => {
+            const { session, epoch } = await chrome.storage.session.get([
+              "session",
+              "epoch",
+            ]);
+            await chrome.alarms.clear("lock");
+            await chrome.storage.session.set({
+              session: { ...session, until: Date.now() - 1 },
+            });
+            return epoch;
+          });
+          // A passive finder reply wins the race with the ordinary idle alarm.
+          const idleTab = await ctx.newPage();
+          await idleTab.goto(finderUrl);
+          await wait("Manage logins");
+          assert.notEqual(
+            await worker.evaluate(
+              async () => (await chrome.storage.session.get("epoch")).epoch,
+            ),
+            epoch,
+          );
+          await idleTab.close();
+          assert.equal(await full.locator("input[type=password]").count(), 0);
+          assert.equal(await full.getByText("Sign in with Kitshn").count(), 0);
+          assert(
+            !JSON.stringify(
+              await worker.evaluate(() => chrome.storage.session.get()),
+            ).includes("unsaved draft"),
+          );
+          await click("Manage logins");
+          await wait("Doc site");
           await click("Lock vault");
           await wait("Unlock Kitpass");
           const lockedAt = calls.length;
@@ -1456,6 +2462,8 @@ exec '${executable}' "$@"
       calls.every(
         (c) =>
           ["state.read", "deploy.context"].includes(c.op) ||
+          (c.card === "tools" &&
+            ["values.read", "secrets.read"].includes(c.op)) ||
           c.path.startsWith("/op/passkey/"),
       ),
     );

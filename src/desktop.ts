@@ -1,7 +1,7 @@
 import { homeCommand } from "./home";
 import { roomChoices, createVault } from "./setup";
 import { account } from "./auth";
-import { chromeLink, install } from "./chrome-host";
+import { desktopLink, install } from "./chrome-host";
 import { catalogCommand, type CatalogCommand } from "./catalog";
 import {
   managed,
@@ -14,6 +14,8 @@ import {
 import {
   snapshot,
   authority,
+  readLogin,
+  loginId,
   commitManaged,
   summary,
   accessLost,
@@ -66,6 +68,11 @@ type Action = CatalogCommand & {
   route: string;
   grant: Grant;
   viewer?: string;
+  resume?: boolean;
+  loadCard?: string;
+  items?: boolean;
+  updateLink?: boolean;
+  linkFolder?: boolean;
   choice: string;
   strong: boolean;
   previewSite: boolean;
@@ -78,6 +85,7 @@ type Action = CatalogCommand & {
   old: string;
   path: string;
   entry: Login;
+  account?: Login;
   id: string;
   digest?: string;
 };
@@ -87,19 +95,55 @@ export async function desktop() {
     "This interface requires pipes.",
   );
   const input: Action = JSON.parse(await Bun.stdin.text());
-  const { action, pass, again, old, path, id } = input;
+  const { pass, again, old, path, id } = input;
+  const action =
+    input.action === "start"
+      ? managed || (!daemon && !process.env.KITPASS_URL)
+        ? "home"
+        : "status"
+      : input.action;
   if (action === "home")
-    return homeCommand(input.strong, undefined, input.viewer);
+    return {
+      ...(await homeCommand(
+        input.strong,
+        undefined,
+        input.viewer,
+        input.resume,
+        input.scope,
+        input.loadCard,
+      )),
+      route: managed ? route : "",
+      sharing: !!managed,
+    };
   if (managed && action !== "chrome-link") usePasskey(input.strong);
-  if (["catalog", "secret", "wire-request"].includes(action))
+  if (
+    [
+      "catalog",
+      "secret",
+      "wire-request",
+      "add-item",
+      "update-item",
+      "delete-item",
+    ].includes(action)
+  )
     return catalogCommand(input);
   if (action === "account")
     return { account: account(passkey || input.strong, managed) };
-  if (action === "chrome-link") install(id, input.strong === true);
+  if (action === "chrome-link")
+    install(
+      id,
+      input.items === true || input.strong === true,
+      input.items === true,
+      input,
+    );
   if (["chrome-status", "chrome-link", "chrome-unlink"].includes(action))
-    return { chrome: chromeLink(action === "chrome-unlink"), vault: !!managed };
+    return {
+      chrome: desktopLink(action === "chrome-unlink", input.revision),
+      linkRoute: managed ? route : "",
+      vault: !!managed,
+    };
   if (action === "generate") return { generated: generate() };
-  if (action === "rooms") return { rooms: roomChoices(input.strong) };
+  if (action === "rooms") return roomChoices(input.strong, input.viewer);
   if (action === "create-vault")
     return createVault(input.choice, id, input.strong);
   if (action === "vaults") return { vaults: vaults(input.strong) };
@@ -111,8 +155,13 @@ export async function desktop() {
       "Remove environment overrides first.",
     );
     const selected = selectedVault(input.choice, input.strong);
-    configure(selected, undefined, input.strong);
-    return { connected: true, route: managedRoute(selected) };
+    // Proof obtained for a different action is not a saved vault preference.
+    configure(selected.id, undefined, selected.requiresProof);
+    return {
+      connected: true,
+      route: managedRoute(selected.id),
+      protected: selected.requiresProof,
+    };
   }
   if (managed && action === "status")
     return { exists: true, managed: true, passkey, route, sharing: true };
@@ -138,6 +187,13 @@ export async function desktop() {
         );
         return { access: true };
       }
+      if ((action === "copy" && input.scope) || action === "copy-user") {
+        const item = readLogin(id, {
+          scope: input.scope,
+          account: input.account,
+        });
+        return { copy: action === "copy" ? item.password : item.username };
+      }
       const state =
         action === "unlock"
           ? snapshot(input.viewer)
@@ -153,7 +209,14 @@ export async function desktop() {
       if (action === "backup")
         return await writeBackup(await exportManaged(state));
       return await operate(state.items, async (items) =>
-        summary(commitManaged(state, imported(state, items))),
+        summary(
+          commitManaged(
+            state,
+            action === "import" || action === "replace"
+              ? imported(state, items)
+              : items,
+          ),
+        ),
       );
     } catch (error) {
       return {
@@ -292,12 +355,12 @@ export async function desktop() {
   }
   async function operate(
     items: Login[],
-    commit: (items: Login[]) => Promise<unknown>,
+    commit: (items: Login[]) => Promise<object>,
   ): Promise<unknown> {
     if (action === "shares" || action === "recipients") {
       const entry = items.find((e) => e.id === id);
       if (action === "recipients") check(entry, "Choose a saved login.");
-      return { directory: directory(), action, title: entry?.name };
+      return { directory: directory(items), action, title: entry?.name };
     }
     if (action === "ask") return requestStatus(id);
     if (action === "test" || action === "rotate-key")
@@ -347,22 +410,25 @@ export async function desktop() {
         notice:
           "Shared until " +
           new Date(result.endsAt).toISOString().slice(11, 16) +
-          " UTC.",
+          " UTC. Share reference " +
+          result.reference +
+          ".",
         refresh: true,
       };
     }
     if (action === "detail") return { detail: entry };
     if (action === "copy") return { copy: entry!.password };
     const next = items.filter((e) => e !== entry);
-    if (action === "save")
-      next.push(
-        login({
-          ...input.entry,
-          id: entry?.id ?? crypto.randomUUID(),
-          favorite: entry?.favorite ?? false,
-        }),
-      );
-    else if (action === "favorite")
+    if (action === "save") {
+      check(!id || entry, "Refresh this login.");
+      const updated = login({
+        ...input.entry,
+        id: entry?.id ?? (managed ? loginId() : crypto.randomUUID()),
+        favorite: entry?.favorite ?? false,
+      });
+      return { ...(await commit([...next, updated])), selected: updated.id };
+    }
+    if (action === "favorite")
       next.push({ ...entry!, favorite: !entry!.favorite });
     else check(action === "delete", "Unknown command.");
     return commit(next);

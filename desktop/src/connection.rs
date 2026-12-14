@@ -116,37 +116,56 @@ impl Kitpass {
     fn chrome_panel(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let linked = &self.directory;
-        let mut panel=p.card().w(px(470.)).gap_3().child(title("Link Chrome"))
-            .child(p.muted("Open the Kitpass extension. Copy its link ID and paste it here. Only link your own installation."));
+        let current = linked["current"] == true;
+        let mut panel = p.card().w(px(470.)).gap_3().child(title("Link Chrome"));
+        if linked["vault"] == true
+            && let Some(name) = linked["vaultLabel"].as_str()
+        {
+            panel = panel.child(p.muted(format!("Vault · {name}")));
+        }
         if linked["linked"] == true {
             panel = panel
                 .child(p.muted(if linked["current"] == true {
                     if linked["secrets"] == true {
-                        "Linked · Includes secrets across cards"
+                        if linked["values"] == true {
+                            "Linked · Secrets and values"
+                        } else {
+                            "Linked · Secrets only"
+                        }
                     } else {
                         "Linked · Vault only"
                     }
                 } else {
                     "Connection changed. Link the extension again."
                 }))
-                .child(div().text_sm().child(text(&linked["extension"])))
                 .child(self.button("chrome-unlink", "Unlink Chrome", false, cx));
         }
+        if linked["suggested"].is_string() {
+            panel = panel
+                .child(p.muted("Open chrome://extensions. Enable Developer mode and choose Load unpacked for the Kitpass folder."))
+                .child(row().gap_2()
+                    .child(self.button("copy-extension-path", "Copy folder path", false, cx))
+                    .child(self.button("manual-extension", "Use another folder", false, cx)));
+        } else if !current {
+            panel = panel
+                .child(p.muted("In the Kitpass extension, open “Need a link ID?” and copy the ID. Paste it here."))
+                .child(self.input("Extension link ID"));
+        }
         panel = panel
-            .child(self.input("Extension link ID"))
             .child(p.muted(if linked["vault"] == true {
-                "The extension can open this vault and start Kitshn sign-in."
+                "Chrome can use logins in this vault. You can also let it read items across cards and edit items in this vault."
             } else {
-                "Connect a vault first, or allow access to secrets across cards."
+                "Choose a vault or allow access to secrets and values across cards."
             }))
             .child(
                 p.button(
                     "opt-in",
-                    "Allow secrets across cards",
-                    "Also allow access to Kitshn secrets outside this vault.",
+                    "Allow secrets and values",
+                    "Read secrets and values across cards. Only this vault accepts edits.",
                     if self.proof { Tone::On } else { Tone::Default },
                     cx,
                 )
+                .toggled(self.proof)
                 .on_click(cx.listener(|v, _, _, cx| {
                     if !v.busy {
                         v.proof = !v.proof;
@@ -154,10 +173,14 @@ impl Kitpass {
                     }
                 })),
             );
-        if linked["vault"] == true || self.proof {
+        if (linked["vault"] == true || self.proof)
+            && (!current || self.proof != (linked["values"] == true))
+        {
             panel = panel.child(self.button(
                 "chrome-link",
-                if linked["linked"] == true {
+                if current {
+                    "Update access"
+                } else if linked["linked"] == true {
                     "Replace link"
                 } else {
                     "Link extension"
@@ -166,7 +189,10 @@ impl Kitpass {
                 cx,
             ));
         }
-        panel.child(self.button("back-chrome", "Back", false, cx))
+        if current {
+            panel = panel.child(p.muted("To use a different extension, unlink this one first."));
+        }
+        panel.child(self.button("back-home", "Back", false, cx))
     }
 }
 
@@ -174,7 +200,7 @@ impl Kitpass {
     fn new_vault_panel(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let rooms = self.directory["rooms"].as_array().unwrap();
-        let mut panel=p.card().w(px(470.)).child(row().justify_between().child(title("New login vault")).child(self.button("home","Back",false,cx)))
+        let mut panel=p.card().w(px(470.)).child(row().justify_between().child(title("New login vault")).child(self.button("back-home","Back",false,cx)))
             .child(p.muted("Choose a Room you control. Members with inherited control can read logins. Check each group in Kitshn."));
         for (i, room) in rooms.iter().enumerate() {
             let selected = room["choice"] == self.selected;
@@ -223,8 +249,24 @@ impl Kitpass {
                 ),
             );
         }
+        if self.directory["protectedRooms"] == true && self.read("Vault name", cx).is_empty() {
+            panel = panel
+                .child(p.muted("A Room needs a Kitshn passkey."))
+                .child(if self.auth == "passkey" {
+                    self.button("passkey-login", "Confirm with passkey", true, cx)
+                } else if self.auth == "login" {
+                    self.button("sign-in", "Sign in with Kitshn", true, cx)
+                } else {
+                    self.button("rooms-passkey", "Use passkey", true, cx)
+                });
+            if rooms.is_empty() {
+                return panel;
+            }
+        }
         if rooms.is_empty() {
-            return panel.child(p.muted("No eligible Rooms. Check your passkey session or ask a Room owner to create a private vault for you."));
+            return panel.child(
+                p.muted("No eligible Rooms. Ask a Room owner to create a private vault for you."),
+            );
         }
         panel = panel.child(self.input("Vault name")).child(p.muted(
             "Kitpass creates an empty card. Review access on the next screen before you connect.",

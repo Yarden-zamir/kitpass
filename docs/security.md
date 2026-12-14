@@ -2,7 +2,7 @@
 
 ## Sign-in and setup
 
-Desktop, Chrome and `kitpass home` use the same discovery code. It reads the current Kitshn map and eligible secret names. It skips login payloads and approval requests. A Chrome link limits discovery to the linked vault unless the user also enables cross-card secrets. The first screen can reveal names to someone at an unlocked computer.
+Desktop, Chrome and `kitpass home` use the same discovery code. It reads the current Kitshn map and eligible secret and value names. It skips login payloads and approval requests. A Chrome link limits discovery to the linked vault unless the user also enables cross-card access. The first screen can reveal names to someone at an unlocked computer.
 
 A protected action checks for an existing passkey session first. Kitpass rejects a non-person Member on this path. When available, the prompt shows the current person's email from the Member record. Kitpass binds the return to the Member, verifier, external identity, zone and explicit server setting. It discards pending actions on account changes.
 
@@ -18,7 +18,11 @@ See [sign-in states and actions](journeys.md).
 
 The default clients trust the signed-in Kitshn caller, the local Kitshn executable and the Kitshn service. Kitshn seals the secrets and can decrypt them. Anyone with sufficient card access can read them through Kitshn. Lock hides local data. It does not revoke Kitshn access or demand a new biometric check. Secure every grant path to the card, including Room grants.
 
-The CLI uses `state.read` for discovery and grant checks. Full controllers use `secrets.list` and `secrets.inject` with explicit keys. After you open a vault, a snapshot reads all Kitpass login values into the CLI process. Titles, sites and passwords share an encrypted record. The home screen lists vault names until you open one. The list sent to Chrome or desktop omits passwords. Each password request checks a fresh snapshot. A Member with a per-key Wire gets a shared directory and uses `secrets.read` for a selected login. Kitpass sends values over private pipes and never places passwords in command arguments.
+Desktop and Chrome use the CLI to read the current Member and grants. On first open, a full controller reads the vault with `secrets.list` and `secrets.inject`. A title, website, username and password share one encrypted record. The CLI sends only login labels, sites, usernames, IDs and favorites to the list.
+
+A controller’s copy or fill checks the Member, card, grants and displayed account. Kitpass checks preview overrides through `secrets.list` and reads the selected login through `secrets.read`. Kitshn can include readable plain values from the same vault card in the list. The native process discards them. An editor reads the full record and private fields. Writes still compare the vault snapshot before they proceed. A shared recipient reads only the selected login. The clients use private pipes. They never put passwords in command arguments.
+
+Chrome keeps the labels and a hint to recheck passkey access in extension session memory. The hint grants no access. The popup and tab check the latest shared labels before a refresh. An earlier reply cannot replace a newer list. A change of Member, vault scope or owner role discards the old list.
 
 A login uses `KITPASS_<id>`, with a random 128-bit UUID suffix. Notes and favorites use `KITPASS_PRIVATE_<id>`. Kitpass never includes them in a login Wire. Broad grants still apply to these fields, restore progress and backup keys. Use a dedicated private card. Kitpass checks preview policy at card and key level, including preview overrides. For full controllers, Kitpass requires a dedicated card with only `values_meta`. It rejects offline caching, public access, direct private-key grants and narrow grants to mutate secrets or change card policy. Treat all broad readers and controllers as trusted. A recipient sees only the grants Kitshn discloses to them. The server remains the authority for each read.
 
@@ -35,11 +39,13 @@ Kitpass checks the caller, deployment zone, explicit server override, card, pass
 
 Backups use the format 2 encryption below. The original card holds the wrapping key under `KITPASS_BACKUP_<id>`. The backup never includes this key. Without the card and matching key the file cannot restore data. During restore, `KITPASS_RESTORE` holds a backup ID and random nonce. These give retries stable new IDs. Kitpass checks all existing records against the backup before it resumes. It removes the marker after verification. If another writer changes the data, inspect the card before further writes. Stop restore removes only the progress marker. It keeps all entries already written. A new restore still requires an empty vault.
 
-## Kitshn secrets across cards
+## Kitshn items across cards
 
-Opening Secrets uses `state.read` and `deploy.context`. Neither operation reads secret values into Kitpass. The second operation can name more keys than the map shows. Kitpass only displays a name with a list grant, a direct read grant, visible key metadata or an explicit per-key Wire. A Wire can name a key even if the deployment index omits the card. A Wire alone cannot prove that the key still exists. A card with hidden names can appear without a key. A plain value never qualifies for a secret read.
+The finder requests `state.read` and `deploy.context` in parallel. Neither operation returns key contents. It filters the key names by current grants and visible metadata. A direct Wire can name a key even if Kitshn omits the card from the index. The Wire alone cannot prove that the key still exists. Conflicting types stay hidden until Kitshn supplies the actual type. Find cards with hidden names under **Access** or search by card name. Kitpass filters out its own `KITPASS_` keys.
 
-A card with a narrow Wire can fall outside the deployment index. Kitpass falls back to `secrets.list` for a direct list or wildcard read grant only when the current grants exclude all plain-value reads. It keeps encrypted key names only. If the same Member can also read plain values and the card stays outside the index, Kitpass can miss keys. An exact read Wire still supplies the key name. Kitpass skips known empty approver groups. Kitshn decides when group membership is hidden.
+On cards outside the index, `secrets.list` can include readable plain values. The finder can list automatically when the map rules out plain reads. Otherwise, choose **Load names** on that card. The native process discards any content in the response. A concurrent grant change can affect the response between the access check and the list. A refusal for one empty card leaves other cards available.
+
+Copy and fill check the current Member, zone, explicit server setting and grants on the selected card. Kitpass calls `secrets.read` for a secret and `values.read` for a plain value. Kitshn checks the stored type. Kitpass never sends a raw secret to a form. To save, replace or delete generic items, choose a named private card under direct control. Kitpass rechecks the card, grants, key presence and type. A concurrent write can still win. Deletion includes the preview override. Login backup and restore exclude generic items.
 
 | Access at refresh | Browse | Copy or request | Lock or retry |
 | --- | --- | --- | --- |
@@ -52,9 +58,17 @@ A card with a narrow Wire can fall outside the deployment index. Kitpass falls b
 
 The login vault picker shows eligible cards by Room and rechecks the selected card, Member, zone and reader names before it saves a connection. It stores the card ID internally.
 
-The native clients recheck the Member, zone, explicit server override, passkey route and visible list before each action. Kitshn checks the final read. The calls are separate. A concurrent account change between calls has no atomic identity check. A clipboard failure after an approved read can consume a one-shot approval.
+The map and final operation use separate CLI calls. Kitshn cannot atomically bind them to the same Member. A clipboard error after an approved read can consume one-time access.
 
-Only the default Chrome build supports this view. The native host requires explicit `--secrets` registration. The extension is trusted to read individual secrets across cards with that permission. Lock clears the UI. It does not revoke that permission or end the Kitshn session. Chrome uses the system clipboard without automatic expiry. The desktop uses the same clipboard protections as saved logins. The web app has no access to this interface.
+Only the default Chrome build supports the finder. The native registration allows access to the linked vault. The optional `--secrets` permission adds single secret reads across cards. The `--items` permission adds plain values and item edits on the linked private card. Neither a configuration upgrade nor an old secret-only link grants the wider permission. Lock clears the view. It does not revoke the extension registration. Chrome uses the system clipboard without automatic expiry. Desktop applies its password clipboard protections to all items. The independent website has no access to this interface.
+
+### Ordinary fields
+
+On macOS, **Link Chrome** compares the files under `~/Library/Application Support/Kitpass/Chrome` with the copy in the app bundle. Kitpass derives the unpacked extension ID from the canonical folder path. It checks the folder again at **Link extension**. Before desktop links, updates or unlinks Chrome, it compares the selected vault and registration with those from the start of setup. If either changed, reopen **Link Chrome**. It never reads a browser profile to find the ID. A matching folder cannot prove that Chrome loaded the current files. Reload the extension after each update. Manual setup trusts the ID you supply. Protect the folder and the app from changes after you link them.
+
+Chrome gets access to the current tab after the user invokes the extension. A field action checks the active tab, top document, visible field and form destination. An isolated script holds a short-lived reference to the selected control. It does not read text from the field. For country and address menus it checks the available labels and codes. It accepts a single choice only when the menu has no selection or an empty placeholder. Exactly one enabled option must match. The extension checks the destination again before insertion. It accepts only plain values that Kitshn can return immediately. Contact suggestions use fixed autocomplete tokens and one named card. The review shows key names. A separate click reads the selected values. A changed field or page can interrupt a fill. Check every field before submission.
+
+A site can disguise a field or read inserted text. Treat the page as a recipient. Never use a plain value for a password, one-time code, payment detail or other secret. Use the separate login action on the exact site for passwords.
 
 ## Independent Active Site vaults
 
@@ -79,6 +93,8 @@ Kitpass saves the theme and mode locally, outside the encrypted vault. Browser c
 ## Kitshn authority and shared logins
 
 Kitpass follows the [Kitshn design pillars](https://github.com/Yarden-zamir/kitshn/blob/main/docs/v3/pillars.md) and [access model](https://github.com/Yarden-zamir/kitshn/blob/main/docs/v3/architecture.md). The joined Kitshn executable chooses the caller. Kitpass never reads its machine token or upgrades the caller to the machine. The map owns Members, Rooms, card grants, approvals, Pause and expiry.
+
+A sender and recipient can match a shared login without a password read. If Kitshn hides the title, Kitpass shows the card, any visible approver and a short reference derived from the random login key. The reference only helps identify the login. Kitshn checks access on every read.
 
 Managed sharing grants access to an existing secret and its future edits. Independent site vaults send a separate copy to a Kitshn secrets card. Anyone with sufficient existing store access can read it. This includes inherited grants. Use a dedicated restricted store. The preview lists broad readers visible to the caller and checks that the observed audience still matches before the write. Kitpass requires full control without an Ask for the sender so the map includes all readers. Kitshn decides access at each operation. It can change between the map read, secret write and Wire creation. A pending entry comes from the caller's own effective grants when the normal list hides a key. Its presence promises no access. Each read still goes through Kitshn.
 
@@ -106,7 +122,11 @@ The default extension requires a native messaging host on macOS or Linux. The ma
 | Conflict or uncertain result | Read again                              | Refuse stale writes                          | Never overwrite an existing value | Read again before retry                                      | Discard local changes    |
 | Invalid or inaccessible data | Report failure                          | Refuse                                       | Never treat as empty              | A valid recovery key can bypass a damaged password wrapper   | Leave remote data intact |
 
-The CLI ends its session at process exit. The desktop and web app keep active sessions in memory. Device links persist separately. Chrome keeps a discovery marker, a scope fingerprint for a managed vault or the key for a site vault in extension-only session storage. Kitpass checks the principal and expiry before reuse. Chrome alarms and explicit locks use the same Web Lock as session renewal. A lock clears the key and changes a random session identifier. A late renewal cannot revive the previous session. The idle interval is five minutes. macOS requests a lock on sleep, screen lock and session switch. Chrome listens for a locked idle state. Sleep and timer throttling can delay UI cleanup. Lock before you leave the computer. Each client has its own session. A password change cannot erase data another client already holds.
+The CLI exits after each command. Desktop and web clients keep open sessions in memory. Device links for independent vaults persist separately.
+
+Chrome session storage holds either the key for an independent site vault or an index of managed login labels, IDs, usernames, sites and favorites. The managed index omits passwords, private notes, generic values and the vault content fingerprint. The extension verifies the current Member and access scope before it uses the index. A delayed open or refresh cannot replace newer login labels. A passive refresh does not extend the idle timer. The five-minute idle interval clears drafts and the open vault. Managed labels can survive idle in extension memory until lock or browser exit. An expired optional proof drops the protected view during passive discovery. A passkey rule still applies to protected actions.
+
+Explicit lock or system lock clears the Chrome session. Chrome serializes lock and renewal through one Web Lock and invalidates late responses. macOS requests a lock on sleep, screen lock and user switch. Chrome listens for device lock. Sleep and timer throttling can delay cleanup. Each client has its own session.
 
 ## Trust boundaries
 

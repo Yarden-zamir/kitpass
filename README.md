@@ -1,8 +1,18 @@
 # Kitpass
 
-Use your signed-in [Kitshn](https://github.com/Yarden-zamir/kitshn) account to open logins on desktop, in the CLI and in Chrome. Kitshn seals each login and checks each request. You need no Kitpass password, recovery key or device link.
+Kitpass brings [Kitshn](https://github.com/Yarden-zamir/kitshn) logins, secrets and everyday form values into one search on desktop and in Chrome. It also has a native CLI. Kitpass uses your current Kitshn identity. You need no extra password or recovery key for a Kitshn vault.
 
-**Use sample logins only.** Anyone with broad read access to the card can read your passwords. Check inherited Room grants first. A live test with separate Members and an independent audit remain open. See [release checks](docs/release.md).
+**Use sample data for now.** Anyone with broad read access to a card can read its passwords. Check inherited Room grants first. Live tests with separate Members and an independent audit remain open. See [release checks](docs/release.md).
+
+## Choose what to save
+
+| Item | Example | What you can do |
+| --- | --- | --- |
+| Login | A website account | Generate a password, save, search, fill on the exact site or share through a timed Wire |
+| Secret | A private key for a service | Copy the selected content or request access through a Kitshn Ask |
+| Plain value | A contact email, city or address | Copy it, fill a focused text field or choose fields on a contact form |
+
+A login vault is a private Kitshn card. Kitpass can find existing [secrets and values](#secrets-and-values) without one. Use plain values only for text you intend to share with a page.
 
 ## Get started
 
@@ -14,7 +24,7 @@ npm run build
 npm run build:desktop
 ```
 
-Open `dist/Kitpass.app` on macOS or start `dist/kitpass-desktop` on a computer that has joined Kitshn. With an active session, **Vaults & secrets** opens directly. Search by Room, vault, card or key. You can [use existing secrets](#browse-kitshn-secrets) without a vault. In a terminal, use `kitpass home`.
+Open `dist/Kitpass.app` on macOS or start `dist/kitpass-desktop` on a computer that has joined Kitshn. With an active session, **All items** opens directly. Start typing while the items load. In a terminal, use `./dist/kitpass home`.
 
 If Kitshn needs a session, select **Sign in with Kitshn**. Complete the browser prompt. Check the Member, type and zone in Kitpass. A machine or integration identity can take precedence over a personal session. Kitpass never switches to the machine identity on its own.
 
@@ -22,7 +32,7 @@ If Kitshn needs a session, select **Sign in with Kitshn**. Complete the browser 
 
 **If the browser says the login belongs to another account**, cancel the attempt in Kitpass. Use the account shown in Kitpass for both Kitshn prompts. Switch the Access account in the browser profile that Kitshn opens, then retry. The browser can show a mismatch while Kitshn still waits for approval. If the browser never opens, check the default browser and `cloudflared`. The CLI fallback is `kitshn login` or `kitshn login --passkey`.
 
-To save logins, select an existing vault or choose **New vault**. Choose a restricted Room you control. If Kitshn hides group members, verify access in Kitshn first. Review the control Wires, enter a name and select **Create empty vault**. Kitpass creates a card with only `values_meta`, previews off and no offline cache. It leaves Room permissions intact. If creation stops, check the Room before you retry.
+To save logins, open **Login vaults**. Select an existing vault or choose **New vault**. Choose a restricted Room you control. If a Room needs a passkey, select **Use passkey** in the picker. If Kitshn hides group members, verify access in Kitshn first. Review the control Wires, enter a name and select **Create empty vault**. Kitpass creates a card with only `values_meta`, previews off and no offline cache. It leaves Room permissions intact. If creation stops, check the Room before you retry.
 
 Check everyone who can access the vault. Select **Connect & open** to set the default vault, or **Open vault** for the current one. If you change the default, link Chrome again. The CLI can connect to an existing vault.
 
@@ -47,7 +57,7 @@ The desktop, CLI and Chrome native host share `~/.kitpass/connection.json`. It h
 
 Quit the app before a rebuild. The build verifies the staged app before replacement. The macOS build uses an ad hoc signature. Keep the standalone executable beside `dist/kitpass`.
 
-On macOS, use the key in the menu bar or **Control+Option+Command+K** to bring Kitpass forward. In the app, use **Command+K** for search, **Command+N** for a new login, and **Command+L** to lock. Quick actions leave an open draft in place. The macOS app locks on screen lock, sleep and user switch. It marks its clipboard writes as sensitive and clears them after 30 seconds or on lock if the clipboard still holds that copy.
+On macOS, use the key in the menu bar or **Control+Option+Command+K** to bring Kitpass forward. In the app, use **Command+K** for search, **Command+N** for a new item or login, **Command+S** to save an edit and **Command+L** to lock. Quick actions leave an open draft in place. The macOS app locks on screen lock, sleep and user switch. It marks its clipboard writes as sensitive and clears them after 30 seconds or on lock if the clipboard still holds that copy.
 
 The desktop UI uses Rust and [GPUI](https://gpui.rs) via GPUI Kit. [Discord's CTO identifies GPUI as the framework for its experimental desktop client](https://x.com/svishnevskiy/status/2118081920194203799). [His mobile follow-up describes native mobile views](https://x.com/svishnevskiy/status/2118753826815742254). The posts do not specify a GPUI revision. Kitpass uses the public GPUI snapshot in its Cargo lockfile. The web app and Chrome extension use React.
 
@@ -57,47 +67,65 @@ The desktop app calls the compiled Kitpass executable through private pipes. The
 
 Kitpass starts with **Ink**, a neo-brutalist theme with hard shadows, bold outlines and a dotted background. **Pine** uses green, rounded corners and a plain background. Both follow the system by default. Choose **Light** or **Dark** to override it.
 
-Use **Theme** and **Mode** in the desktop sidebar. On the web and in Chrome, select the palette icon beside **Kitpass**. You can change the theme while the vault is locked.
+Use **Appearance** in the desktop sidebar. On the web and in Chrome, select the palette icon beside **Kitpass**. You can change the theme while the vault is locked.
 
 Each client remembers its own choice. The Chrome popup and full tab share one preference. The web app stores it per origin. Desktop stores it in `~/.kitpass/appearance` or `$KITPASS_CONFIG_DIR/appearance`.
 
 To add a palette, copy an entry in [themes.json](themes.json), give it a new ID and label, and set both sets of colors. Rebuild the clients and run `npm test` to check contrast. Kitpass bundles [Bricolage Grotesque](static/fonts/BricolageGrotesque-OFL.txt) and [JetBrains Mono](static/fonts/JetBrainsMono-OFL.txt) under the SIL Open Font License.
 
-## Browse Kitshn secrets
+## Secrets and values
 
-Use **Vaults & secrets** on desktop. In Chrome, opt in to cross-card access when you link the extension. Search by Room, card, key or access. The list uses the signed-in Kitshn Member. It excludes plain values and the reserved `KITPASS_` namespace. You can only copy raw secrets. Kitpass never fills them into a page.
+Start in **All items**. Type part of a key, Room, website or account. Use ↑ and ↓ to choose a result. Press Enter for the action on that row. Open your login vault once to include its accounts. Kitpass keeps cards with hidden keys in **Access**.
 
-- **Copy secret** reads one key and copies its value.
-- **Request & copy** starts a Kitshn Ask if the Wire requires approval. After approval, select it again. A one-shot approval covers one read. Refresh never spends it.
-- **Copy request** drafts a message for the card owner. Send it yourself. View access alone cannot create an Ask. For a visible key, the message requests an approval Wire for that key alone. For a card with hidden keys, it requests permission to list names.
-- **Use passkey** reopens the list with your Kitshn passkey session. If the session expired, choose **Confirm with passkey**.
+- **Copy** reads one item through Kitshn.
+- **Request & copy** starts an Ask. After approval, repeat the action. Refresh never spends a one-time approval.
+- **Copy request** drafts a message to a card owner. Send it yourself. Only a Wire with an approver can start an Ask.
+- **Use passkey** checks for an active passkey session. If Kitshn asks you to sign in, finish that step and select the item again.
+- **Load names** lists one card when Kitshn omits it from the normal index. Kitshn can include readable plain values in this response. Kitpass discards their contents.
+
+Use **New item** to save a secret or value on a private card you control. With your login vault open, choose **Login** on a blank item to save a website account. Check the Room and audience. Use key names such as `EMAIL`, `HOME_CITY` or `POSTAL_CODE`. Choose **Edit** to replace the content or delete the item. Kitshn removes any preview override with the key. Avoid edits from two clients at once.
 
 ```sh
+kitpass home
+kitpass values
 kitpass secrets
-kitpass secrets --passkey
+kitpass access
+kitpass access "Room / Card"
+kitpass add-item value
+kitpass update-item "Room / Card" HOME_CITY
 kitpass wire-request "Room / Card" KEY
-kitpass wire-request "Room / Card"
+kitpass value "Room / Card" HOME_CITY | trusted-consumer
 kitpass secret "Room / Card" KEY | trusted-consumer
 ```
 
-Use the card name or its full Room path from `kitpass secrets`. Replace `trusted-consumer` with a program that accepts the value on standard input. Kitpass refuses to print the value to a terminal. The CLI reports a pending Ask on standard error. Repeat the command once Kitshn approves it. Use `--passkey` after the key for a passkey session.
+Replace `trusted-consumer` with a program that accepts standard input. Kitpass refuses to print content to a terminal. A pending Ask goes to standard error. A protected read tries your active Kitshn passkey session first. Use `--passkey` to require that session.
+
+If you found a key through **Load names**, append its type to the request, for example `kitpass wire-request "Room / Card" HOME_CITY value`. This avoids another read of the card’s plain values.
+
+The interactive CLI takes one line per prompt. For a multiline plain value, use desktop or Chrome. You can also pipe a multiline secret or value to `add-item` or `update-item`. Kitpass joins the lines with LF and treats the final newline as the end of the input.
 
 ## Chrome
 
-1. On macOS or Linux, open `chrome://extensions` and enable **Developer mode**.
-2. Choose **Load unpacked** and select `dist/extension`. Open the extension and select **Copy link ID**.
-3. In Kitpass desktop, select **Link Chrome** from **Vaults & secrets**. Paste the ID from your own extension. Choose **Link extension**. Return to Chrome and choose **Try again**.
-4. Pin Kitpass or press **Alt+Shift+K**. Unlock the vault. Use the expand button for CSV import, backups and account management.
-5. Select an account and press **Fill**. Check the form before you submit it.
-6. To save a password, enter it on the page. Choose **Save from page** before you submit. Review the login and confirm the change.
+1. In Kitpass desktop, select **Link Chrome**.
+2. Open `chrome://extensions` and enable **Developer mode**. Choose **Load unpacked** or **Reload** for an existing copy.
+3. On a Mac with **Copy folder path**, use that button. In the folder picker, press **Shift+Command+G** and paste the path. For a local build, select `dist/extension`.
+4. If desktop asks for an ID, open the extension and select **Need a link ID?** then **Copy link ID**. Paste it in desktop. Choose **Use another folder** first if you loaded a different copy.
+5. To browse other cards and fill ordinary fields, select **Allow secrets and values**. Choose **Link extension** or **Replace link**.
+6. Return to Chrome and select **Try again**. Pin the extension or press **Alt+Shift+K**.
 
-For cross-card access, select **Allow secrets across cards** before you link. This lets the extension read individual secrets even without a vault. Use **Unlink Chrome** to remove the local registration. Lock any open views first. The CLI equivalent is `kitpass chrome EXTENSION_ID`, optionally with `--secrets`.
+The default link covers only the selected vault. The optional permission lets the extension read individual secrets and values across cards. It also lets you edit items on the linked private card. Existing secret-only links keep their previous scope. To change a current link, open **Link Chrome**, select **Allow secrets and values**, then select **Update access**. Select **Unlink Chrome** to remove the registration or link a different extension. The CLI equivalents are `kitpass chrome EXTENSION_ID`, `--secrets` for secret reads and `--items` for both types.
 
-If your Kitshn session expired, select **Open tab to sign in** in the popup. Start sign-in from that tab. The tab stays open while Kitshn opens its browser prompt. Return to the tab and verify your account.
+### Fill and save
 
-Keep the executable in place. Register again after a card, executable path or extension ID change. Previous read-only registrations need a new registration for managed access. The default build requests no permanent website access. Chrome limits native replies to 1 MiB. Use desktop or CLI for larger lists, previews or backups.
+- **Use a login.** Open your vault once. Choose **Fill** beside the matching account. The popup puts exact site matches first.
+- **Save a login.** In the login manager, choose **Save from page** before you submit. Check the site and account, then save or update.
+- **Fill one field.** Focus a text, email, phone, URL, search or address field. Open Kitpass, find a plain value and choose **Fill field**. Shift+Enter also fills the selected value. For a country or region menu, choose a value that matches one option by name or code.
+- **Fill contact details.** Choose **Review form**. Select one source card. Check the destination and each field, then skip or change any suggestions. Choose **Fill** to insert the selected values. A work email field suggests `WORK_EMAIL`, and a home email field suggests `HOME_EMAIL`.
+- **Import or back up.** Expand Kitpass into a tab. Open the vault or select **Manage logins**.
 
-Kitpass reads a form only on request. It never submits a form or monitors other tabs. It matches the exact scheme, host and port. It requires HTTPS, except on loopback. It supports one visible password field in the top document. It requires a same-origin POST form. It refuses embedded frames, ambiguous fields and cross-origin submit overrides. Fill also skips new-password fields. Use copy or manual entry for other layouts. The destination page can read a filled password.
+Kitpass accesses a form only on request. It never submits the form. A page can read any value you insert. Check the displayed site before you fill. The extension uses the top document on HTTPS or local loopback. Login fill needs one visible password field and a same-origin POST form. It skips new-password fields. Contact suggestions use 28 HTML autocomplete labels for names, addresses, organizations, email and phone numbers. Kitpass skips duplicate and nonempty fields in **Review form**. It skips menus with an existing selection. If a name or code matches several options, Kitpass leaves the menu unchanged. If several forms appear, focus one first. Use **Fill field** for other ordinary text inputs. Raw secrets stay out of form suggestions.
+
+If your Kitshn login expired, choose **Open tab to sign in**. Return to that tab and verify your account. Keep the executable in place. Link Chrome again after a card, executable path or extension ID change. The default build requests no permanent website access. Use desktop or CLI for replies over Chrome’s 1 MiB limit.
 
 ## Shared logins and timed Wires
 
@@ -109,6 +137,8 @@ To share, use a Member with full control of a dedicated Kitshn vault card. Confi
 4. **Revoke** removes one direct Wire. Other Wires can still grant access. Expiry and revocation never erase a copy someone saved. Rotate the website password when necessary.
 
 **The timer ends only the Wire you create.** An approver needs direct read access to the secret without another approval. Kitshn can let that approver create a broader or longer grant. For one-time access, select a one-shot approval in Kitshn and inspect the resulting Wires.
+
+If Kitshn hides the account name, match the share reference with the sender. The reference stays the same when another grant expires. It grants no access.
 
 If a login requires approval, select **Copy password** or **Fill** to start the Ask. After approval, repeat that action. Kitpass skips the preview so a single approval covers the read. Check the site before you choose **Fill**. Even a failed fill can consume the approval.
 
@@ -177,23 +207,26 @@ Read the [security model and state transitions](docs/security.md) before you tes
 
 ## Verification
 
-Set `KITSHN_SOURCE` to the trusted checkout for the integration tests. The [Kitshn source used for the local tests](https://github.com/Yarden-zamir/kitshn/tree/3dffea58b2d68c17e91ad3aaf96e00e889314da6) includes the Active Site adapter. The tests use temporary directories, synthetic accounts and a fresh browser profile.
+Set `KITSHN_SOURCE` to the trusted checkout for the integration tests. The [Kitshn source used for the local tests](https://github.com/Yarden-zamir/kitshn/tree/e5c5a14bc2d40590d769777773d6a4228fb8933d) includes the Active Site adapter. The tests use temporary directories, synthetic accounts and a fresh browser profile.
 
 ```sh
 npm run build
 npm run check
 npm test
 npm run test:login
+npm run test:everyday
+npx playwright install chromium
+npm run test:fields
+npm run test:stores
 npm run test:site
 npm run build:desktop
-npm run test:bundle  # macOS
-npx playwright install chromium
+KITPASS_CHROME=1 npm run test:bundle  # macOS
 npm run e2e:native  # use npm run e2e for the browser and CLI only
 KITPASS_NATIVE=1 KITPASS_CHROME=1 npm run test:managed
 KITPASS_NATIVE=1 KITPASS_CHROME=1 npm run test:card
 kitshn try --no-build --check --port 18787
 ```
 
-See [user journeys](docs/journeys.md) and [release checks](docs/release.md) for the test boundaries and deployment steps. The card suite runs the installed Kitshn CLI against a disposable operation server. It simulates policy decisions and uses an isolated test key store. The native suite includes the browser suite. On macOS it renders GPUI in a hidden window and skips app activation, the menu bar item and the global shortcut. Each test step checks that the window stays hidden and inactive. Set `KITPASS_SHOTS` to an existing temporary directory for test screenshots. The desktop test drives the view actions and checks the result. It does not automate the OS file picker.
+See [user journeys](docs/journeys.md) and [release checks](docs/release.md) for the test boundaries and deployment steps. The store suite builds the Kitshn CLI and uses its session checks, store and permission rules with disposable identities and SQLite. The card suite runs the installed Kitshn CLI against a disposable operation server. It simulates policy decisions and uses an isolated test key store. The native suite includes the browser suite. On macOS it renders GPUI in a hidden window and skips app activation, the menu bar item and the global shortcut. Each test step checks that the window stays hidden and inactive. Set `KITPASS_SHOTS` to an existing temporary directory for test screenshots. The desktop test drives the view actions and checks the result. It does not automate the OS file picker.
 
 [MIT license](LICENSE)

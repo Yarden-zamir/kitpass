@@ -17,6 +17,7 @@ import {
   keyPattern,
   readers,
   grantsLogin,
+  type MapState,
 } from "./sharing";
 import { backup, createDevice, unlock, managedBackupLimit } from "./vault";
 
@@ -27,9 +28,9 @@ const privateKey = (id: string) => "KITPASS_PRIVATE_" + id.slice(8);
 const backupKey = (id: string) => "KITPASS_BACKUP_" + id.toUpperCase();
 const digest = (data: unknown) =>
   new Bun.CryptoHasher("sha256").update(JSON.stringify(data)).digest("hex");
-export function authority(viewer?: string) {
+export function authority(viewer?: string, state?: MapState, strong = passkey) {
   check(managed, "Connect a Kitshn vault with kitpass connect.");
-  const { map, card, wires } = context();
+  const { map, card, wires } = context(state);
   check(
     !viewer || viewer === identity(map),
     "Kitshn account changed. Refresh and review access.",
@@ -41,20 +42,23 @@ export function authority(viewer?: string) {
       g.ops === null &&
       g.asks === null &&
       (g.endsAt === null || g.endsAt > Date.now()) &&
-      (!g.needsPasskey || passkey),
+      (!g.needsPasskey || strong),
   );
   check(
     owner ||
       card.grants.some(
         (g) =>
-          g.leafId === map.viewer.memberId && g.ops !== null && grantsLogin(g),
+          g.leafId === map.viewer.memberId &&
+          g.ops !== null &&
+          grantsLogin(g) &&
+          (!g.needsPasskey || strong),
       ),
     "Check the vault grant and your Kitshn passkey session.",
   );
   const scope = digest([
     identity(map),
     card.id,
-    passkey,
+    strong,
     owner,
     readers(card),
     card.grants.filter((g) => g.leafId === map.viewer.memberId),
@@ -141,6 +145,43 @@ export function snapshot(viewer?: string, expectedScope?: string) {
   };
 }
 export type Snapshot = ReturnType<typeof snapshot>;
+// A login's site, account and password live together. On the common path
+// Kitshn checks the caller and reads one login, never the whole vault.
+export function readLogin(
+  id: string,
+  selected?: {
+    scope?: string;
+    account?: Pick<Login, "name" | "origin" | "username">;
+  },
+) {
+  const auth = authority();
+  check(
+    auth.owner &&
+      keyPattern.test(id) &&
+      (!selected || selected.scope === auth.scope),
+    "Vault access changed. Refresh your logins.",
+  );
+  // Kitshn exposes preview overrides only in the key list.
+  check(listKeys().has(id), "This login is unavailable. Refresh your logins.");
+  const { value } = op("secrets.read", { cardId: managed, key: id });
+  let item: Login;
+  try {
+    item = login({ ...JSON.parse(value), id, note: "", favorite: false });
+  } catch {
+    throw new Problem("This login is unavailable. Refresh your logins.");
+  }
+  if (selected) {
+    const shown = selected.account;
+    check(
+      shown &&
+        item.name === shown.name &&
+        item.origin === shown.origin &&
+        item.username === shown.username,
+      "Login changed. Refresh your logins.",
+    );
+  }
+  return item;
+}
 export function summary(state: Snapshot) {
   return {
     managed: true as const,
@@ -152,7 +193,10 @@ export function summary(state: Snapshot) {
     member: state.member,
     readers: state.readers,
     passkey,
-    items: search(state.items, "").map(({ password, ...rest }) => rest),
+    items: search(state.items, "").map(({ password, ...rest }) => ({
+      ...rest,
+      note: "",
+    })),
   };
 }
 export function current(stamp: string) {

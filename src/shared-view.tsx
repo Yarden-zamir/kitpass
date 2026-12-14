@@ -2,7 +2,7 @@ import { active, lock } from "./session";
 import { useState } from "react";
 import { Button } from "./appearance";
 import { check, login, message, Problem, type Login } from "./model";
-import { access, type Target } from "./browser";
+import { access, AuthNeeded, type Target } from "./browser";
 type Row = {
   oneShot: boolean;
   otherAccess: string[];
@@ -29,6 +29,7 @@ async function native(
     if (stamp) await lock();
     throw new Problem("Check the Chrome link in Kitpass desktop.");
   }
+  if (stamp && result?.auth) throw new AuthNeeded(result.auth, result.error);
   if (result?.lock) await lock();
   check(result && !result.error, result?.error || "Check Kitshn access.");
   return result;
@@ -37,7 +38,9 @@ export function SharedView({
   page,
   stamp,
   strong,
+  onAuth,
 }: {
+  onAuth?: (method: "login" | "passkey") => void;
   strong?: boolean;
   page?: Target;
   stamp?: string;
@@ -54,6 +57,7 @@ export function SharedView({
       await action();
     } catch (e) {
       P(undefined);
+      if (e instanceof AuthNeeded && onAuth) return onAuth(e.method);
       S(message(e));
     } finally {
       B(false);

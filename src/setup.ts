@@ -2,14 +2,14 @@ import { check, Problem } from "./model";
 import { op, ApprovalPending, passkey } from "./native";
 import {
   conflictsWithVault,
+  identity,
   roomPath,
   live,
   vaults,
   type MapState,
 } from "./sharing";
 
-function rooms(strong: boolean) {
-  const map = op("state.read", {}, strong) as MapState;
+function rooms(strong: boolean, map: MapState = op("state.read", {}, strong)) {
   check(
     map.pauseMode === "off",
     "Kitshn is paused. Try again after access resumes.",
@@ -90,13 +90,28 @@ function rooms(strong: boolean) {
     })
     .sort((a, b) => a.name.localeCompare(b.name));
 }
-export function roomChoices(strong = passkey) {
-  return rooms(strong).map(({ choice, name, audience, hidden }) => ({
-    choice,
-    name,
-    audience,
-    hidden,
-  }));
+export function roomChoices(strong = passkey, viewer?: string) {
+  const map: MapState = op("state.read", {}, strong);
+  check(
+    !viewer || identity(map) === viewer,
+    "Kitshn account changed. Check your session again.",
+  );
+  const visible = rooms(strong, map);
+  const protectedRooms =
+    !strong &&
+    map.members.some(
+      (m) => m.id === map.viewer.memberId && m.verifier === "person",
+    ) &&
+    rooms(true, map).length > visible.length;
+  return {
+    protectedRooms,
+    rooms: visible.map(({ choice, name, audience, hidden }) => ({
+      choice,
+      name,
+      audience,
+      hidden,
+    })),
+  };
 }
 export function createVault(choice: string, raw: string, strong = passkey) {
   const name = raw.trim();

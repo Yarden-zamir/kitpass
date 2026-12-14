@@ -31,6 +31,7 @@ export class AuthNeeded extends Problem {
     super(message);
   }
 }
+export class LinkUnavailable extends Problem {}
 export async function native<T>(
   action: string,
   fields: object = {},
@@ -50,15 +51,16 @@ export async function native<T>(
       action !== "home"
     )
       throw new StaleVault("Kitpass disconnected.");
-    throw new Problem("Check the Chrome link in Kitpass desktop.");
+    throw new LinkUnavailable("Check the Chrome link in Kitpass desktop.");
   }
   checkActive();
-  if (result?.lock) throw new StaleVault(result.error);
   if (result?.auth) throw new AuthNeeded(result.auth, result.error);
+  if (result?.lock) throw new StaleVault(result.error);
   check(result && !result.error, result?.error || "Check Kitshn access.");
-  if (action === "status" || action === "open")
+  if (action === "status" || action === "open" || action === "home")
     check(
-      !KITPASS_STRONG || result.passkey,
+      !KITPASS_STRONG ||
+        (action === "home" ? result.connection?.passkey : result.passkey),
       "Choose a vault with a passkey session in Kitpass desktop.",
     );
   return result;

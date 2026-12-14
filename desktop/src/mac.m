@@ -92,7 +92,7 @@ void kp_install(void) {
       RegisterEventHotKey(kVK_ANSI_K, cmdKey | controlKey | optionKey, key,
                           GetApplicationEventTarget(), 0, &hotKey) == noErr;
   NSArray *names = @[
-    registered ? @"Find login    ⌃⌥⌘K" : @"Find login", @"Lock vault",
+    registered ? @"Find item    ⌃⌥⌘K" : @"Find item", @"Lock Kitpass",
     @"New login", @"Favorites"
   ];
   for (NSUInteger i = 0; i < names.count; i++) {

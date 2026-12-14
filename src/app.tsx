@@ -1,14 +1,24 @@
 import { SignIn } from "./connection";
 import type { Home } from "./home";
-import { AuthNeeded } from "./browser";
-import type { Catalog } from "./catalog";
+import { AuthNeeded, LinkUnavailable } from "./browser";
+import type { Catalog, Entry } from "./catalog";
+import { Finder, type EditItem } from "./finder";
+import {
+  fillField,
+  inspectField,
+  inspectForm,
+  fillForm,
+  type FormTarget,
+} from "./form-field";
 import { native as sendNative, nativeVault, type ManagedView } from "./browser";
 import {
   active as checkActive,
   lock,
+  nativeSession,
   remember,
   resume,
   timeout,
+  type LoginIndex,
 } from "./session";
 import { matches, update, StaleVault } from "./kitshn";
 import { trust, openDevice } from "./device";
@@ -43,6 +53,7 @@ import {
 import {
   fileLimit,
   check,
+  Problem,
   generate,
   login,
   merge,
@@ -77,7 +88,7 @@ import {
 import type { RecordVersion } from "./kitshn";
 
 const brand = (
-  <div className="brand" data-tip="Kitpass protects your personal logins.">
+  <div className="brand" data-tip="Find and use your Kitshn items.">
     <img width="35" height="35" src="icon.png" alt="" />
     Kitpass
   </div>
@@ -325,80 +336,112 @@ function GateForm({
   );
 }
 
-function sessionId(view: ManagedView) {
+function sessionId(view: LoginIndex) {
   return (view.passkey ? "passkey:" : "") + view.scope;
 }
 function App() {
+  const [starting, setStarting] = useState(nativeVault);
   const [managed, setManaged] = useState<ManagedView>();
-  const [catalog, setCatalog] = useState<Catalog>();
+  const [index, setIndex] = useState<LoginIndex>();
   const [secretQuery, filterSecrets] = useState("");
   const [home, setHome] = useState<Home>();
   const [auth, setAuth] = useState<"login" | "passkey">();
   const account = home?.account;
+  const catalog = home?.catalog;
   const [locked, setLocked] = useState(false);
   function native<T>(action: string, fields: object = {}) {
     return sendNative<T>(action, {
-      strong: managed?.passkey || account?.strong,
+      strong: managed?.passkey ?? account?.strong,
       ...fields,
     });
   }
-  async function verify(strong = false, viewer = home?.viewer) {
+  type Connection = {
+    vault?: string;
+    secrets: boolean;
+    values: boolean;
+    passkey: boolean;
+  };
+  const [connection, setConnection] = useState<Connection>();
+  const csv = useRef("");
+  async function verify(
+    strong?: boolean,
+    passive = false,
+    loadCard?: string,
+    retry = true,
+  ): Promise<void> {
     setLocked(false);
     setAuth(undefined);
-    setHome(undefined);
-    setCatalog(undefined);
+    const session = await nativeSession();
+    const cached = session?.view;
+    const revision = session?.revision;
     try {
-      const result = await sendNative<{ home: Home }>("home", {
-        strong,
-        viewer,
-      });
+      const result = await sendNative<{ home: Home; connection: Connection }>(
+        "home",
+        {
+          strong: strong ?? (session?.catalogProof || !!cached?.passkey),
+          viewer: home?.viewer,
+          scope: cached?.scope,
+          resume: passive,
+          loadCard,
+        },
+      );
+      const verified = result.home.resumeVault ? cached : undefined;
+      const accepted = await remember(
+        verified ? sessionId(verified) : "home",
+        "native",
+        false,
+        verified,
+        { passive, strong: result.home.account.strong, revision },
+      );
+      if (accepted === false && retry && !loadCard)
+        return verify(strong, passive, undefined, false);
       activity.current = Date.now();
-      await remember("home", "native");
+      setConnection(result.connection);
+      setIndex(accepted === false ? undefined : verified);
+      setManaged(undefined);
       setHome(result.home);
-      setCatalog(result.home.catalog);
     } catch (error) {
-      if (error instanceof AuthNeeded && error.method === "passkey")
-        setHome(home);
-      else filterSecrets("");
+      if (!(error instanceof AuthNeeded && error.method === "passkey")) {
+        filterSecrets("");
+        setHome(undefined);
+        setIndex(undefined);
+        await remember("home", "native", false, undefined, {
+          passive,
+          strong: false,
+          revision,
+        });
+      }
+      setManaged(undefined);
+      if (!connection) setConnection(await sendNative<Connection>("status"));
       throw error;
     }
   }
-  const [connection, setConnection] = useState<{
-    vault?: string;
-    secrets: boolean;
-    passkey: boolean;
-  }>();
-  const csv = useRef("");
-  async function openManaged(expected?: string) {
-    const result = await native<ManagedView>(
-      "open",
-      expected
-        ? {
-            strong: expected.startsWith("passkey:"),
-            scope: expected.split(":").at(-1),
-          }
-        : {
-            viewer: home?.viewer,
-            strong: account?.strong || home?.vaults[0]?.protected,
-          },
-    ).catch(async (error) => {
-      if (expected) await lock();
-      else if (!(error instanceof AuthNeeded)) {
-        setCatalog(undefined);
-        setHome(undefined);
-        filterSecrets("");
-      }
-      throw error;
+  async function openManaged(createLogin = false, retry = true): Promise<void> {
+    const revision = (await nativeSession())?.revision;
+    const result = await sendNative<ManagedView>("open", {
+      viewer: home?.viewer,
+      strong: index?.passkey ?? !!home?.vaults[0]?.requiresProof,
+      scope: index?.scope,
     });
-    if (expected && sessionId(result) !== expected) return lock();
     activity.current = Date.now();
-    await remember(sessionId(result), "native");
+    const accepted = await remember(
+      sessionId(result),
+      "native",
+      false,
+      result,
+      { revision },
+    );
+    if (accepted === false) {
+      if (retry) return openManaged(createLogin, false);
+      throw new Problem("Another view updated the vault. Open it again.");
+    }
     setAuth(undefined);
     setHome(undefined);
-    setCatalog(undefined);
+    setIndex(undefined);
     filterSecrets("");
     setManaged(result);
-    change(result.owner ? "vault" : "shared");
+    if (createLogin && result.owner && !result.restoring) edit();
+    else change(result.owner ? "vault" : "shared");
   }
   async function changeManaged(action: string, params: object = {}, id = "") {
     const next = await native<ManagedView>(action, {
@@ -409,6 +452,7 @@ function App() {
       next.scope === managed!.scope,
       "Kitshn access changed. Unlock again.",
     );
+    await remember(sessionId(next), "native", false, next);
     setManaged(next);
     change("vault");
     S(next.selected ?? id);
@@ -487,21 +531,18 @@ function App() {
     try {
       await action();
     } catch (error) {
-      if (error instanceof AuthNeeded && !managed) {
-        setAuth(error.method);
-        return;
-      }
+      // An unlinked first launch is setup. A failed explicit retry is an error.
+      if (starting && !connection && error instanceof LinkUnavailable) return;
+      if (error instanceof AuthNeeded) return challenge(error.method);
       if (error instanceof StaleVault) {
         if (nativeVault)
           try {
             sessionStorage.setItem(
               "kitpass.lockReason",
               catalog
-                ? error.message.includes("passkey")
-                  ? "Sign in with a passkey and reopen Kitshn secrets."
-                  : error.message.startsWith("Kitshn is paused")
-                    ? "Kitshn is paused. Try again after access resumes."
-                    : "Access changed. Reopen Kitshn secrets."
+                ? error.message.startsWith("Kitshn is paused")
+                  ? "Kitshn is paused. Try again after access resumes."
+                  : "Access changed. Refresh Kitshn items."
                 : error.message.startsWith("Save unconfirmed.")
                   ? error.message.split(" operations returned.")[0] +
                     " operations returned. Check saved logins before retry."
@@ -516,13 +557,18 @@ function App() {
       B(false);
     }
   }
+  function challenge(method: "login" | "passkey") {
+    if (method === "passkey" && account && account.kind !== "person")
+      return E("A Kitshn passkey requires a person. Check the active Member.");
+    change("vault");
+    setManaged(undefined);
+    if (method === "login" || index?.passkey) setIndex(undefined);
+    if (method === "login") setHome(undefined);
+    setAuth(method);
+  }
   async function currentAccess() {
     if (managed) {
-      const fresh = await native<ManagedView>("open", {
-        scope: managed.scope,
-      }).catch(() => null);
-      if (fresh?.stamp !== managed.stamp)
-        throw new StaleVault("Kitshn access changed. Unlock again.");
+      await native("check-access", { scope: managed.scope });
       return;
     }
     try {
@@ -545,24 +591,27 @@ function App() {
     });
   }
   useEffect(() => {
-    if (notice && !catalog) {
+    if (notice && !notice.startsWith("Waiting for Kitshn approval")) {
       const id = setTimeout(() => N(""), 2400);
       return () => clearTimeout(id);
     }
-  }, [notice, catalog]);
+  }, [notice]);
   useEffect(() => {
     void task(async () => {
       T(await target());
       if (nativeVault) {
-        setConnection(await native("status"));
-        const scope = await resume("native");
+        const session = await resume("native");
         const reason = sessionStorage.getItem("kitpass.lockReason");
         sessionStorage.removeItem("kitpass.lockReason");
         try {
-          if (scope === null) setLocked(true);
-          else if (scope && scope !== "home") await openManaged(scope);
-          else
-            await verify(new URLSearchParams(location.search).has("confirm"));
+          if (session === null) {
+            setConnection(await sendNative<Connection>("status"));
+            setLocked(true);
+          } else {
+            const confirm = new URLSearchParams(location.search).has("confirm");
+            if (confirm) history.replaceState(null, "", "?full");
+            await verify(confirm ? true : undefined, !confirm);
+          }
           if (reason) E(reason);
         } catch (error) {
           if (!reason || error instanceof StaleVault) throw error;
@@ -571,7 +620,7 @@ function App() {
         return;
       }
       const record = await sync();
-      const key = await resume(record.principal!);
+      const key = (await resume(record.principal!))?.key;
       R(record);
       if (!record.box) {
         G("setup");
@@ -588,13 +637,14 @@ function App() {
           await lock();
         }
       }
-    });
+    }).finally(() => setStarting(false));
   }, []);
   useEffect(() => {
     if ((!vault && !pending && !managed && !catalog && !home) || auth) return;
     const expire = () => {
       if (Date.now() - activity.current >= timeout) {
         if (extension && (managed || vault || home)) {
+          if (home) activity.current = Date.now();
           void lock(true);
           return true;
         }
@@ -603,9 +653,12 @@ function App() {
       }
     };
     function active(event: Event) {
-      if (expire() || !event.isTrusted) return;
+      if (!event.isTrusted || (!home && expire())) return;
       activity.current = Date.now();
-      if (home) void remember("home", "native", true).catch(() => {});
+      if (home)
+        void remember(index ? sessionId(index) : "home", "native", true).catch(
+          () => {},
+        );
       if (managed)
         void remember(sessionId(managed), "native", true).catch(() => {});
       if (extension && vault)
@@ -616,6 +669,7 @@ function App() {
         if ((event.metaKey || event.ctrlKey) && event.key === "k") {
           event.preventDefault();
           filter.current?.focus();
+          filter.current?.select();
         }
       }
     }
@@ -638,7 +692,7 @@ function App() {
       window.removeEventListener("pointerdown", active);
       document.removeEventListener("visibilitychange", expire);
     };
-  }, [vault, busy, pending, managed, catalog, home, auth]);
+  }, [vault, busy, pending, managed, index, catalog, home, auth]);
 
   function prepare({ vault, code }: { vault: Vault; code: string }) {
     activity.current = Date.now();
@@ -661,8 +715,13 @@ function App() {
     let active = true;
     function checkAccess() {
       if (document.visibilityState !== "visible") return;
-      void native("check-access", { scope: managed!.scope }).catch(() => {
-        if (active) void lock();
+      void native("check-access", { scope: managed!.scope }).catch((error) => {
+        if (!active) return;
+        if (error instanceof AuthNeeded && error.method === "passkey") {
+          change("vault");
+          setManaged(undefined);
+          void task(() => verify(false, true));
+        } else void lock();
       });
     }
     document.addEventListener("visibilitychange", checkAccess);
@@ -755,21 +814,40 @@ function App() {
         (e) => e.origin === page!.origin && e.username === data.username,
       );
       edit({
-        ...(match ?? {
-          name: new URL(page!.origin).hostname,
-          id: crypto.randomUUID(),
-          origin: page!.origin,
-          note: "",
-          favorite: false,
-        }),
+        ...(match
+          ? await detail(match)
+          : {
+              name: new URL(page!.origin).hostname,
+              id: crypto.randomUUID(),
+              origin: page!.origin,
+              note: "",
+              favorite: false,
+            }),
         ...data,
       });
     });
   }
-  function fill(entry: LoginSummary) {
+  function useLogin(entry: LoginSummary, fill: boolean, username = false) {
     void task(async () => {
-      await access(page!, await detail(entry));
-      N("Filled. Review the form before you submit.");
+      const view = managed ?? index;
+      const fresh = view
+        ? (
+            await sendNative<{ item: Login }>("use-login", {
+              strong: view.passkey,
+              scope: view.scope,
+              key: entry.id,
+              account: entry,
+            })
+          ).item
+        : await detail(entry);
+      checkActive();
+      if (fill) {
+        await access(page!, fresh);
+        N("Filled. Review the form before you submit.");
+      } else {
+        await copy(username ? fresh.username : fresh.password);
+        N("Copied to clipboard");
+      }
     });
   }
   function fileInput(file?: File) {
@@ -797,7 +875,7 @@ function App() {
         }
       });
   }
-  const expand = popup && (
+  const expand = popup && mode !== "edit" && !pending && !plan && (
     <Button
       tip="Open the vault in a full tab."
       className="icon"
@@ -824,52 +902,165 @@ function App() {
       )}
     </>
   );
-  function browse(
-    strong = catalog?.strong ??
-      managed?.passkey ??
-      account?.strong ??
-      connection?.passkey,
-  ) {
+  function browse(proof?: boolean, card?: Catalog["requests"][number]) {
     void task(async () => {
-      if (!managed) return verify(strong);
-      const result = await native<{ catalog: Catalog }>("catalog", {
-        strong,
-        scope: strong && !catalog?.strong ? undefined : catalog?.scope,
-      });
-      activity.current = Date.now();
-      setCatalog(result.catalog);
+      await verify(proof, proof === undefined, card?.cardId);
+      change("vault");
     });
   }
-  const browseButton = connection?.secrets && (
+  const browseButton = nativeVault && (
     <Button
-      aria-label="Kitshn secrets"
+      aria-label="All items"
       disabled={busy}
-      tip="List visible secret names across Kitshn cards."
+      tip="Search your logins and linked Kitshn items."
       onClick={() => browse()}
     >
       <Library />
-      <span>Kitshn secrets</span>
+      <span>All items</span>
     </Button>
   );
-  if (nativeVault && !auth && (home || catalog)) {
-    const cards =
-      home?.vaults.filter((v) =>
-        (v.room + " / " + v.name)
-          .toLowerCase()
-          .includes(secretQuery.trim().toLowerCase()),
-      ) ?? [];
-    const rows = (catalog?.entries ?? []).filter((row) =>
-      [row.room, row.card, row.cardId, row.key, row.access].some((value) =>
-        value.toLowerCase().includes(secretQuery.trim().toLowerCase()),
-      ),
-    );
+  function useItem(row: Entry | Catalog["requests"][number], fill: boolean) {
+    void task(async () => {
+      const item = "key" in row ? row : undefined;
+      const request = row.access === "View only";
+      if (fill)
+        check(
+          page && item?.kind === "value" && row.access === "Copy",
+          "Choose a plain value and a field.",
+        );
+      const field = fill ? await inspectField(page!) : undefined;
+      check(
+        !fill || field,
+        "Focus an ordinary text field on this page, then reopen Kitpass.",
+      );
+      const result = await sendNative<{
+        copy?: string;
+        notice?: string;
+        request?: boolean;
+      }>(request ? "wire-request" : "secret", {
+        strong: item?.protected ?? false,
+        scope: catalog!.scope,
+        access: row.access,
+        cardId: row.cardId,
+        secretKey: item?.key,
+        kind: item?.kind,
+      });
+      checkActive();
+      if (result.notice) return N(result.notice);
+      check(typeof result.copy === "string", "No result.");
+      if (field) {
+        check(!result.request, "Choose a plain value to fill.");
+        await fillField(page!, field, result.copy);
+        return N(field.label + " filled on " + page!.origin);
+      }
+      await copy(result.copy);
+      N(
+        request
+          ? "Request copied. Send it to the card owner. No Ask was sent."
+          : (item?.kind === "value" ? "Value" : "Secret") +
+              " copied to clipboard.",
+      );
+    });
+  }
+  function reviewForm(show: (form: FormTarget) => void) {
+    void task(async () => {
+      const form = page && (await inspectForm(page));
+      check(
+        form,
+        "Focus an empty contact or address field and reopen Kitpass. For other text, use Fill field.",
+      );
+      show(form);
+    });
+  }
+  function insertFields(
+    form: FormTarget,
+    mapping: Record<string, Entry>,
+    close: () => void,
+  ) {
+    void task(async () => {
+      const items = Object.values(mapping);
+      const cardId = items[0]?.cardId;
+      check(
+        page &&
+          catalog &&
+          cardId &&
+          items.every(
+            (item) =>
+              item.kind === "value" &&
+              item.access === "Copy" &&
+              item.cardId === cardId,
+          ),
+        "Choose plain values from one card.",
+      );
+      const keys = [...new Set(items.map((item) => item.key))];
+      const { values } = await sendNative<{ values: string[] }>("form-values", {
+        scope: catalog.scope,
+        cardId,
+        keys,
+        strong: items.some((item) => item.protected),
+      });
+      checkActive();
+      check(
+        Array.isArray(values) && values.length === keys.length,
+        "Check access and review the form again.",
+      );
+      const fields = Object.fromEntries(
+        Object.entries(mapping).map(([token, item]) => [
+          token,
+          values[keys.indexOf(item.key)],
+        ]),
+      );
+      try {
+        await fillForm(page, form, fields);
+      } finally {
+        // Each reviewed set of fields can be used only once.
+        close();
+      }
+      N(
+        items.length +
+          (items.length === 1 ? " field filled on " : " fields filled on ") +
+          page.origin,
+      );
+    });
+  }
+  function saveItem({ action, ...fields }: EditItem, done: () => void) {
+    void task(async () => {
+      const result = await sendNative<{ notice: string }>(action, fields);
+      done();
+      try {
+        await verify(undefined, true);
+        N(result.notice);
+      } catch (error) {
+        N(result.notice);
+        throw error;
+      }
+    });
+  }
+  if (nativeVault && !auth && (home || (starting && !locked)))
     return (
-      <main className="gate catalog">
-        <section>
+      <Finder
+        home={home}
+        managed={index}
+        page={page}
+        busy={busy || starting}
+        query={secretQuery}
+        search={filterSecrets}
+        input={filter}
+        refresh={browse}
+        use={useItem}
+        open={(createLogin) => void task(() => openManaged(createLogin))}
+        useLogin={useLogin}
+        save={saveItem}
+        inspect={reviewForm}
+        fill={insertFields}
+        feedback={feedback}
+        linked={!!connection?.vault}
+        legacy={!!connection?.secrets && !connection.values}
+        header={(canExpand) => (
           <div className="row mast">
             {brand}
             <Appearance />
-            {expand}
+            {canExpand && expand}
             <Button
               aria-label="Lock"
               className="icon"
@@ -879,158 +1070,9 @@ function App() {
               <Lock />
             </Button>
           </div>
-          <fieldset disabled={busy}>
-            <div className="row">
-              <h1>
-                {home
-                  ? connection?.secrets
-                    ? "Vaults & secrets"
-                    : "Vault"
-                  : "Kitshn secrets"}
-              </h1>
-              {managed && (
-                <Button
-                  tip="Close the list."
-                  onClick={() => {
-                    setCatalog(undefined);
-                    filterSecrets("");
-                    N("");
-                    E("");
-                  }}
-                >
-                  Back
-                </Button>
-              )}
-            </div>
-            <p>
-              {account
-                ? [account.name, account.kind, account.zone].join(" · ")
-                : catalog?.displayName}
-            </p>
-            {!catalog && !home?.notice ? null : (
-              <>
-                <div className="row">
-                  <input
-                    type="search"
-                    aria-label="Search secrets"
-                    ref={filter}
-                    placeholder={
-                      home ? "Search vaults and secrets" : "Search secrets"
-                    }
-                    value={secretQuery}
-                    onChange={(e) => filterSecrets(e.target.value)}
-                  />
-                  <Button
-                    className="icon"
-                    aria-label="Refresh secrets"
-                    tip="Refresh access."
-                    onClick={() => browse()}
-                  >
-                    <RefreshCw />
-                  </Button>
-                </div>
-              </>
-            )}
-            {feedback}
-            {home?.notice && <p>{home.notice}</p>}
-            {cards.map((v) => (
-              <div key={v.choice} className="secret-row">
-                <div>
-                  <strong>{v.name}</strong>
-                  <p>{v.room}</p>
-                </div>
-                <Button
-                  className="primary"
-                  tip="Check access and open this vault."
-                  onClick={() => void task(() => openManaged())}
-                >
-                  {v.protected ? "Use passkey" : "Open vault"}
-                </Button>
-              </div>
-            ))}
-            {home && !home.vaults.length && (
-              <p>
-                {connection?.vault
-                  ? "Check access to your linked vault in Kitpass desktop."
-                  : "Choose a vault in Kitpass desktop and link Chrome again to save logins."}
-              </p>
-            )}
-            {!cards.length &&
-              !rows.length &&
-              (secretQuery ? (
-                <p>No matches.</p>
-              ) : (
-                catalog && <p>No visible secrets.</p>
-              ))}
-            {rows.map((row) => {
-              const request = row.access === "View only";
-              const proof = row.access.startsWith("Passkey");
-              return (
-                <div
-                  className="secret-row"
-                  key={JSON.stringify([row.cardId, row.key])}
-                >
-                  <div>
-                    <strong>{row.key || "Key names hidden"}</strong>
-                    <p>
-                      {row.room} / {row.card}
-                    </p>
-                    <small>{row.access}</small>
-                  </div>
-                  <Button
-                    tip={
-                      request
-                        ? "Copy a request for the card owner. This sends nothing."
-                        : proof
-                          ? "Refresh with a Kitshn passkey session."
-                          : "Read once through Kitshn. Repeat after approval."
-                    }
-                    onClick={() =>
-                      proof
-                        ? browse(true)
-                        : void task(async () => {
-                            const result = await native<{
-                              copy?: string;
-                              notice?: string;
-                            }>(request ? "wire-request" : "secret", {
-                              home: !managed,
-                              strong: catalog!.strong,
-                              scope: catalog!.scope,
-                              access: row.access,
-                              cardId: row.cardId,
-                              secretKey: row.key,
-                            });
-                            checkActive();
-                            if (result.notice) return N(result.notice);
-                            check(
-                              typeof result.copy === "string",
-                              "No result.",
-                            );
-                            await copy(result.copy);
-                            N(
-                              request
-                                ? "Request copied. Send it to the card owner. No Ask was sent."
-                                : "Secret copied to clipboard.",
-                            );
-                          })
-                    }
-                  >
-                    {request
-                      ? "Copy request"
-                      : proof
-                        ? "Use passkey"
-                        : row.access === "Ask"
-                          ? "Request & copy"
-                          : "Copy secret"}
-                  </Button>
-                </div>
-              );
-            })}
-          </fieldset>
-        </section>
-      </main>
+        )}
+      />
     );
-  }
   if (nativeVault && !managed)
     return (
       <main className="gate">
@@ -1073,24 +1115,33 @@ function App() {
               <>
                 <h1>Link Chrome</h1>
                 <p>
-                  Open Kitpass desktop. Select Link Chrome beside your vaults.
-                  Paste this extension’s link ID there.
+                  In Kitpass desktop, select <strong>Link Chrome</strong>. For
+                  the standard Mac folder, choose{" "}
+                  <strong>Link extension</strong>.
                 </p>
-                <code>{chrome.runtime.id}</code>
-                <Button
-                  tip="Copy this extension’s link ID."
-                  onClick={() => copied(chrome.runtime.id, true)}
-                >
-                  Copy link ID
-                </Button>
+                <details className="manual-link">
+                  <summary>Need a link ID?</summary>
+                  <code>{chrome.runtime.id}</code>
+                  <Button
+                    tip="Copy this extension’s link ID for Kitpass desktop."
+                    onClick={() => copied(chrome.runtime.id, true)}
+                  >
+                    Copy link ID
+                  </Button>
+                </details>
                 <p>
-                  Choose whether to allow secrets across cards. You can use that
-                  option without a vault.
+                  Choose <strong>Allow secrets and values</strong> to fill
+                  ordinary fields or use Kitpass without a login vault.
                 </p>
                 <Button
                   className="primary"
                   tip="Check the desktop link."
-                  onClick={() => location.reload()}
+                  onClick={() =>
+                    void task(async () => {
+                      await sendNative<Connection>("status");
+                      location.reload();
+                    })
+                  }
                 >
                   Try again
                 </Button>
@@ -1231,7 +1282,7 @@ function App() {
           <Button
             tip="Fill this login on the current site."
             className="primary"
-            onClick={() => fill(item)}
+            onClick={() => useLogin(item, true)}
           >
             <MousePointerClick />
             Fill
@@ -1240,14 +1291,7 @@ function App() {
         <Button
           tip="Copy the password."
           aria-label="Copy password"
-          onClick={() =>
-            void task(async () => {
-              const fresh = await detail(item);
-              checkActive();
-              await copy(fresh.password);
-              N("Copied to clipboard");
-            })
-          }
+          onClick={() => useLogin(item, false)}
         >
           <Copy />
           {!popup && "Copy password"}
@@ -1286,9 +1330,15 @@ function App() {
           {browseButton}
         </nav>
         <div className="lower">
-          <footer data-tip="The vault locks after five minutes of inactivity.">
+          <footer
+            data-tip={
+              managed
+                ? "Kitpass clears open drafts after five idle minutes."
+                : "The vault locks after five minutes of inactivity."
+            }
+          >
             <ShieldCheck />
-            Locks after 5 min
+            {managed ? "Kitshn session" : "Locks after 5 min"}
           </footer>
           <Button tip="Lock the vault." onClick={() => void lock()}>
             <Lock />
@@ -1419,6 +1469,7 @@ function App() {
             </form>
           ) : mode === "shared" ? (
             <SharedView
+              onAuth={nativeVault ? challenge : undefined}
               strong={managed?.passkey}
               page={page}
               stamp={managed?.stamp}
@@ -1689,7 +1740,11 @@ function App() {
                 <Search />
                 <input
                   type="search"
-                  data-tip="Search by name, site, username or note."
+                  data-tip={
+                    managed
+                      ? "Search by name, site or username."
+                      : "Search by name, site, username or note."
+                  }
                   aria-label="Search your vault"
                   ref={filter}
                   placeholder="Search your vault"
@@ -1755,7 +1810,7 @@ function App() {
                                   tip="Copy the username."
                                   className="icon"
                                   aria-label="Copy username"
-                                  onClick={() => copied(entry.username)}
+                                  onClick={() => useLogin(entry, false, true)}
                                 >
                                   <Copy />
                                 </Button>
@@ -1817,7 +1872,7 @@ function App() {
                         tip="Copy the username."
                         className="icon"
                         aria-label="Copy username"
-                        onClick={() => copied(current.username)}
+                        onClick={() => useLogin(current, false, true)}
                       >
                         <Copy />
                       </Button>

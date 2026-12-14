@@ -1,4 +1,4 @@
-# Kitpass 0.5 release checks
+# Kitpass 0.7 release checks
 
 **Use sample logins only.** Independent source reviews covered the site and managed designs. The managed review found gaps in desktop and Chrome lock behavior, large backups, restore retries and preview overrides. A second design review found additional problems with one-time approvals, access checks and partial writes. Local tests cover a single approved read, missing fingerprints, deployment changes, preview and capability restrictions, interrupted saves, oversized Chrome backups and restore cancellation. Live policy checks and an independent audit remain open.
 
@@ -8,18 +8,19 @@ Check the [user journeys](journeys.md) from a fresh installation and after sessi
 
 | Boundary          | What the tests check                                                                                                                                        | What remains                                                                                   |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Sign-in and setup | Direct discovery without password reads, simulated passkey handoff, cancellation, changed Member, persistent lock, empty vault creation and Chrome linking | Real browser and passkey, server permissions and Chrome policy |
-| Cross-card secrets | Metadata discovery, direct reads, Ask retry, view-only drafts, passkey routes, Chrome opt-in and stale callers | Real approval delivery and cross-Member access changes |
+| Sign-in and setup | Direct discovery without password reads, simulated passkey handoff, cancellation, changed Member, persistent lock, protected Room selection, empty vault creation and Chrome linking | Real browser and passkey, server permissions and Chrome policy |
+| Secrets and values | Named items, isolated card errors, direct reads, Ask retry, private-card edits, passkey routes, Chrome opt-in and stale callers | Real approval delivery and cross-Member access changes |
+| Everyday use | One login read per copy, parallel discovery, text fields, address menus, React forms, changed destinations, concurrent Chrome views and idle drafts | Timing on remote installations and third-party form behavior |
 | Kitshn vaults     | Discovery, normal and passkey routes, per-key preview checks, session loss, real Chrome toolbar action, Wire updates, large backups and interrupted restore | Real passkey enrollment and independent server enforcement                                     |
 | Vault and backups | Wrong keys, edited ciphertext, malformed data, version conflicts, fresh keys on restore, old links rejected                                                 | External cryptography review and a restore drill on a second physical device                   |
 | Site identity     | Real Active Site router and SQLite, anonymous and view restrictions, Pause, CSRF, account switch before a save                                              | Live Access identity mapping and an atomic principal check on personal writes                  |
 | Chrome            | Actual MV3 popup and full tab in Chromium, form refusals, CSV confirmation, download and restore, competing lock and renewal                                | Signed extension updates, real profile and machine lock events                                 |
-| Kitshn cards      | Installed CLI and Chrome native messaging against simulated operations, timed Wires, expiry, Ask and passkey routes, partial writes                         | Enforcement by a private test deployment with separate Members                                 |
+| Kitshn cards      | Installed CLI and Chrome native messaging against simulated operations, shared account references, timed Wires, expiry, Ask and passkey routes, partial writes                         | Enforcement by a private test deployment with separate Members                                 |
 | macOS             | Hidden GPUI window and focus checks, private pasteboard, signed local package, bundled CLI and version checks                                                                       | Keychain prompts, sleep, user switch, shortcut conflicts, file picker and distribution signing |
 
 ## Local update checks
 
-Quit Kitpass. Build the CLI and app from the same trusted checkout. Run `npm run test:bundle` on macOS.
+Quit Kitpass. Build the CLI and app from the same trusted checkout. Run `KITPASS_CHROME=1 npm run test:bundle` on macOS. Chromium uses a disposable home and the native registration from the packaged app. The test checks the folder ID, permission scope, changed files, vault changes and unlink.
 
 The build stages an app under `dist`. It checks the ad hoc signature, identifier, icon, version, build number and executable names. It checks the CLI protocol with a temporary home. It keeps the previous bundle until the replacement passes inspection. A failed final inspection restores the previous bundle. An interrupted process can leave a staging directory with `Previous.app`. Inspect both bundles before recovery. The tests use disposable copies for an upgrade, a rebuild, a changed icon, a wrong identifier and a downgrade.
 

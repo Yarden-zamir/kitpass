@@ -1,6 +1,387 @@
 const BACKGROUND_TEST: bool = cfg!(target_os = "macos");
 include!("../src/view.rs");
 
+fn shot(w: &Window, name: &str) {
+    if let Ok(dir) = std::env::var("KITPASS_SHOTS") {
+        w.render_to_image()
+            .unwrap()
+            .save(PathBuf::from(dir).join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+// Each step sees a freshly drawn window, after the previous command settled.
+// Return keystrokes for the window to dispatch outside the entity update.
+fn check_finder(
+    step: usize,
+    v: &mut Kitpass,
+    w: &mut Window,
+    cx: &mut Context<Kitpass>,
+) -> Option<&'static str> {
+    let lock =
+        gpui_kit::base::test_support::find(w, &[], &ElementId::from("lock")).expect("Lock button");
+    assert!(lock.visible() && lock.bounds().bottom() <= w.viewport_size().height);
+    let focused = |field: &str, v: &Kitpass, w: &Window, cx: &App| {
+        v.fields[field].read(cx).focus_handle(cx).is_focused(w)
+    };
+    let set = |field: &str,
+               value: &'static str,
+               v: &Kitpass,
+               w: &mut Window,
+               cx: &mut Context<Kitpass>| {
+        v.fields[field].update(cx, |s, cx| s.set_value(value, w, cx))
+    };
+    let mut keys = "";
+    match step {
+        0 => {
+            assert!(v.screen == Logins && focused(FIND_LOGINS, v, w, cx));
+            assert_eq!(v.hits(cx).len(), 1);
+            keys = "d o c";
+        }
+        1 => {
+            assert_eq!(v.read(FIND_LOGINS, cx), "doc");
+            keys = "cmd-n";
+        }
+        2 => {
+            assert!(v.screen == Editor && focused("Title", v, w, cx));
+            assert!(v.fields["Password"].read(cx).presentation().is_masked());
+            shot(w, "new-login");
+            keys = "x cmd-k";
+        }
+        3 => {
+            assert!(v.screen == Editor && v.read("Title", cx) == "x");
+            keys = "escape";
+        }
+        4 => {
+            assert!(v.screen == Logins && focused(FIND_LOGINS, v, w, cx));
+            assert_eq!(v.read(FIND_LOGINS, cx), "doc");
+            keys = "cmd-k";
+        }
+        5 => {
+            assert!(v.screen == Secrets && focused(FIND, v, w, cx));
+            assert_eq!(v.session["managed"], true);
+            let original = v.session["passkey"].take();
+            v.session["passkey"] = false.into();
+            assert_eq!(v.account["strong"], true);
+            for action in [
+                "check-access",
+                "copy",
+                "copy-user",
+                "detail",
+                "favorite",
+                "recipients",
+                "shares",
+                "backup",
+            ] {
+                let request = v.request(action, cx).unwrap();
+                assert_eq!(
+                    request["strong"], false,
+                    "{action} must use the vault's proof"
+                );
+            }
+            assert_eq!(v.request("home", cx).unwrap()["strong"], true);
+            assert_eq!(v.request("unlock", cx).unwrap()["strong"], false);
+            v.session["passkey"] = original;
+            assert!(matches!(v.hits(cx).as_slice(), [Hit::Login(0)]));
+            keys = "enter";
+        }
+        6 => {
+            assert!(v.notice.starts_with("Copied."), "{}", v.notice);
+            keys = "escape";
+        }
+        7 => {
+            assert!(v.read(FIND, cx).is_empty());
+            assert_eq!(v.hits(cx).len(), 7);
+            assert!(matches!(v.hits(cx)[0], Hit::Login(0)));
+            shot(w, "open-ink-light");
+            set(FIND, "SaMpLe ExAmPle", v, w, cx);
+            assert!(matches!(v.hits(cx).as_slice(), [Hit::Login(0)]));
+            set(FIND, "", v, w, cx);
+            let title = v.session["items"][0]["name"].take();
+            v.session["items"][0]["name"] = "  ".into();
+            assert!(v.hits(cx).iter().all(|hit| !matches!(hit, Hit::Login(_))));
+            v.session["items"][0]["name"] = title;
+            keys = "down down up";
+        }
+        8 => {
+            assert_eq!(v.finder.cursor, Some(1));
+            assert!(
+                matches!(v.hits(cx)[1],Hit::Item(i) if v.directory["entries"][i]["key"] == "DIRECT")
+            );
+            shot(w, "choose-item");
+            let refresh = json!({"home": {
+                "viewer":v.viewer,"account":v.account,"catalog":v.directory,
+                "vaults":v.directory["vaults"],"resumeVault":true
+            }});
+            let mut reordered = refresh.clone();
+            let mut other = v.directory["entries"][0].clone();
+            other["cardId"] = "another".into();
+            other["key"] = "DIRECT".into();
+            other["access"] = "Copy".into();
+            reordered["home"]["catalog"]["entries"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, other);
+            let expected = v.selection(v.current_hit(cx).unwrap());
+            v.receive(reordered, w, cx);
+            assert_eq!(v.finder.cursor, Some(2));
+            assert!(v.selection(v.current_hit(cx).unwrap()) == expected);
+            let mut removed = refresh.clone();
+            removed["home"]["catalog"]["entries"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|item| item["key"] != "DIRECT");
+            v.receive(removed, w, cx);
+            assert!(v.current_hit(cx).is_none());
+            v.receive(refresh, w, cx);
+            assert!(v.current_hit(cx).is_none());
+            v.move_cursor(true, cx);
+            assert_eq!(v.finder.cursor, Some(0));
+            v.move_cursor(true, cx);
+            v.perform("appearance", w, cx);
+        }
+        9..=16 => {
+            let themes = [
+                ("ink", "light"),
+                ("ink", "dark"),
+                ("pine", "dark"),
+                ("pine", "light"),
+            ];
+            let (theme, mode) = themes[(step - 9) % 4];
+            if step == 9 {
+                shot(w, "appearance");
+            } else {
+                assert_eq!((v.appearance.theme, v.appearance.mode), (theme, mode));
+                assert_eq!(Theme::global(cx).is_dark(), mode == "dark");
+                shot(
+                    w,
+                    &format!(
+                        "finder-{theme}-{mode}-{}",
+                        if step < 13 { "wide" } else { "small" }
+                    ),
+                );
+            }
+            if step == 12 {
+                w.resize(size(px(820.), px(660.)));
+            }
+            if step == 13 {
+                assert_eq!(w.viewport_size(), size(px(820.), px(660.)));
+            }
+            let (theme, mode) = themes[(step - 8) % 4];
+            v.set_appearance(Appearance { theme, mode }, w, cx);
+        }
+        17 => {
+            assert!(v.appearance_open);
+            keys = "escape z z";
+        }
+        18 => {
+            assert!(!v.appearance_open && v.hits(cx).is_empty());
+            shot(w, "no-matches");
+            keys = "escape";
+        }
+        19 => {
+            assert_eq!(v.finder.cursor, Some(0));
+            shot(w, "open-small");
+            v.filter_items(Filter::Values, w, cx);
+        }
+        20 => {
+            assert!(
+                matches!(v.hits(cx).as_slice(), [Hit::Item(i)] if v.directory["entries"][*i]["key"] == "PLAIN")
+            );
+            shot(w, "values");
+            keys = "cmd-n";
+        }
+        21 => {
+            assert!(v.screen == KeyEditor && focused("Key name", v, w, cx));
+            assert!(v.multiline.is_some() && !v.fields.contains_key("Content"));
+            shot(w, "new-value");
+            v.finder.filter = Filter::Secrets;
+            v.set_item_type(false, w, cx);
+            set("Key name", "PERSONAL_CITY", v, w, cx);
+            keys = "enter";
+        }
+        22 => {
+            assert!(focused("Content", v, w, cx));
+            assert!(v.fields["Content"].read(cx).presentation().is_masked());
+            shot(w, "new-secret");
+            set("Content", "discard-me", v, w, cx);
+            v.set_item_type(true, w, cx);
+            assert!(v.read("Content", cx).is_empty());
+            assert_eq!(v.read("Key name", cx), "PERSONAL_CITY");
+            keys = "cmd-z r enter i cmd-s";
+        }
+        23 | 25 => {
+            assert!(
+                v.screen == Secrets && v.notice == "Item saved.",
+                "{}",
+                v.notice
+            );
+            let i = rows(&v.directory["entries"])
+                .iter()
+                .position(|e| e["key"] == "PERSONAL_CITY")
+                .unwrap();
+            assert_eq!(v.directory["entries"][i]["kind"], "value");
+            assert!(v.finder.filter == Filter::Values);
+            assert_eq!(v.read(FIND, cx), "PERSONAL_CITY");
+            assert!(v.current_hit(cx) == Some(Hit::Item(i)));
+            shot(w, "saved-value");
+            v.edit_item(Some(i), w, cx);
+        }
+        24 => {
+            assert!(
+                v.read("Content", cx).is_empty()
+                    && v.multiline
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(w)
+            );
+            shot(w, "edit-value");
+            v.multiline
+                .as_ref()
+                .unwrap()
+                .update(cx, |input, cx| input.set_value("River\nValley", w, cx));
+            assert_eq!(
+                v.request("update-item", cx).unwrap()["value"],
+                "River\nValley"
+            );
+            keys = "cmd-s x";
+        }
+        26 => {
+            v.perform("delete-item", w, cx);
+            assert!(v.confirm);
+            keys = "x";
+        }
+        27 => {
+            assert!(!v.confirm);
+            v.perform("delete-item", w, cx);
+        }
+        28 => {
+            assert!(v.confirm);
+            shot(w, "delete-value");
+            v.perform("delete-item", w, cx);
+        }
+        29 => {
+            assert_eq!(v.notice, "Item deleted.");
+            assert_eq!(v.hits(cx).len(), 1);
+            v.filter_items(Filter::Access, w, cx);
+        }
+        30 => {
+            assert!(matches!(v.hits(cx).as_slice(), [Hit::Request(_)]));
+            shot(w, "access");
+            assert_eq!(v.hit_action(Hit::Request(0)).0, "Copy request");
+            v.directory["requests"][0]["access"] = "Load names".into();
+            cx.notify();
+        }
+        31 => {
+            assert_eq!(v.hit_action(Hit::Request(0)).0, "Load names");
+            shot(w, "load-names");
+            let request = v.request("load-names", cx).unwrap();
+            assert_eq!(request["action"], "home");
+            assert_eq!(request["loadCard"], "hidden");
+            assert_eq!(request["viewer"], v.viewer);
+            v.directory["requests"][0]["access"] = "View only".into();
+            v.filter_items(Filter::Vaults, w, cx);
+        }
+        32 => {
+            assert!(matches!(v.hits(cx).as_slice(), [Hit::Vault(_)]));
+            shot(w, "vaults");
+            v.perform("chrome-status", w, cx);
+        }
+        33 => {
+            assert!(v.screen == ChromeLink);
+            shot(w, "return-chrome");
+            keys = "escape";
+        }
+        34 => {
+            assert!(v.screen == Secrets && v.session["managed"] == true);
+            v.activity = Instant::now() - IDLE;
+            assert!(!v.expire(w, cx));
+            v.quick(4, w, cx);
+        }
+        35 => {
+            assert!(v.screen == Favorites && v.hits(cx).is_empty());
+            shot(w, "no-favorites");
+            v.quick(3, w, cx);
+        }
+        36 => {
+            assert!(v.screen == Editor);
+            shot(w, "login-small");
+            set("Password", "discard-me", v, w, cx);
+            v.activity = Instant::now() - IDLE;
+            assert!(v.expire(w, cx));
+            assert!(v.fields.is_empty() && v.multiline.is_none());
+        }
+        37 => {
+            assert!(v.screen == Secrets && !v.locked && v.session["managed"] == true);
+            assert!(focused(FIND, v, w, cx));
+            v.perform("vault", w, cx);
+        }
+        38 => {
+            assert!(v.screen == Logins);
+            shot(w, "logins-small");
+            w.resize(size(px(1020.), px(760.)));
+            keys = "cmd-k";
+        }
+        39 => {
+            assert!(v.screen == Secrets);
+            set(FIND, "Doc", v, w, cx);
+            v.filter_items(Filter::Values, w, cx);
+            keys = "cmd-n";
+        }
+        40 => {
+            assert!(v.screen == KeyEditor && v.finder.plain);
+            assert!(
+                gpui_kit::base::test_support::find(w, &[], &ElementId::from("new"))
+                    .unwrap()
+                    .visible()
+            );
+            v.perform("new", w, cx);
+        }
+        41 => {
+            assert!(v.screen == Editor && v.return_list == Secrets);
+            set("Title", "Zulu example", v, w, cx);
+            set("Website", "https://zulu.invalid", v, w, cx);
+            set("Username", "example", v, w, cx);
+            set("Password", "temporary", v, w, cx);
+            keys = "cmd-s";
+        }
+        42 => {
+            assert!(
+                v.screen == Secrets && v.finder.filter == Filter::All,
+                "{}",
+                v.notice
+            );
+            assert_eq!(v.read(FIND, cx), "");
+            let Hit::Login(i) = v.current_hit(cx).unwrap() else {
+                panic!("Missing saved login")
+            };
+            assert_eq!(v.session["items"][i]["name"], "Zulu example");
+            assert_ne!(v.finder.cursor, Some(0));
+            shot(w, "new-login-selected");
+            v.selected = text(&v.session["items"][i]["id"]);
+            v.perform("detail", w, cx);
+        }
+        43 => {
+            assert_eq!(v.read("Title", cx), "Zulu example");
+            v.perform("delete", w, cx);
+            assert!(v.confirm);
+            v.perform("delete", w, cx);
+        }
+        44 => {
+            assert!(v.screen == Secrets);
+            assert_eq!(rows(&v.session["items"]).len(), 1);
+            v.perform("vault", w, cx);
+        }
+        _ => {
+            assert_eq!(w.viewport_size(), size(px(1020.), px(760.)));
+            return None;
+        }
+    }
+    Some(keys)
+}
+
 fn main() {
     let target = std::env::var("KITPASS_URL")
         .or_else(|_| std::env::var("KITSHN_SERVER"))
@@ -11,12 +392,14 @@ fn main() {
         let device = std::env::var_os("KITPASS_TEST_DEVICE").is_some();
         cx.spawn_in(w, async move |this, cx| {
             let mut step = if std::env::var_os("KITPASS_TEST_MANAGED").is_some() {
-                -14
+                -20
             } else {
                 0
             };
             let mut appearance_step = 0;
-            for _ in 0..120 {
+            let mut finder_step = 0;
+            let managed = std::env::var_os("KITPASS_TEST_MANAGED").is_some();
+            for _ in 0..220 {
                 cx.background_executor()
                     .timer(Duration::from_millis(160))
                     .await;
@@ -29,6 +412,7 @@ fn main() {
                     w.draw(cx).clear(cx);
                 })
                 .unwrap();
+                let mut keys = "";
                 let finished = this
                     .update_in(cx, |v, w, cx| {
                         if v.busy {
@@ -46,6 +430,15 @@ fn main() {
                             return false;
                         }
                         if sharing {
+                            if step == 0
+                                && managed
+                                && BACKGROUND_TEST
+                                && let Some(input) = check_finder(finder_step, v, w, cx)
+                            {
+                                finder_step += 1;
+                                keys = input;
+                                return false;
+                            }
                             if let Ok(dir) = std::env::var("KITPASS_SHOTS") {
                                 w.render_to_image()
                                     .unwrap()
@@ -53,15 +446,21 @@ fn main() {
                                     .unwrap();
                             }
                             match step {
-                                -14 => {
+                                -20 => {
                                     assert!(v.screen == Connect);
                                     assert!(v.account.is_null());
-                                    assert_eq!(v.auth, "login");
-                                    v.perform("sign-in", w, cx);
+                                    let enforced =
+                                        std::env::var("KITPASS_PASSKEY").as_deref() == Ok("1");
+                                    assert_eq!(v.auth, if enforced { "passkey" } else { "login" });
+                                    v.perform(
+                                        if enforced { "passkey-login" } else { "sign-in" },
+                                        w,
+                                        cx,
+                                    );
                                     v.activity = Instant::now() - IDLE;
                                     assert!(!v.expire(w, cx));
                                 }
-                                -13 => {
+                                -19 => {
                                     assert!(v.screen == Secrets && v.session.is_null());
                                     let home = PathBuf::from(
                                         std::env::var_os("KITPASS_CONFIG_DIR").unwrap(),
@@ -71,47 +470,122 @@ fn main() {
                                         "",
                                     )
                                     .unwrap();
-                                    v.field(
-                                        "Search vaults and secrets",
-                                        "PROOF".into(),
-                                        false,
-                                        w,
-                                        cx,
-                                    );
+                                    v.field(FIND, "PROOF".into(), false, w, cx);
                                     v.perform("catalog-passkey", w, cx)
                                 }
-                                -12 => {
+                                -18 => {
                                     assert_eq!(v.auth, "passkey");
                                     assert_eq!(v.account["email"], "member@example.invalid");
                                     v.perform("passkey-login", w, cx)
                                 }
-                                -11 => {
-                                    assert_eq!(v.read("Search vaults and secrets", cx), "PROOF");
+                                -17 => {
+                                    assert_eq!(v.read(FIND, cx), "PROOF");
                                     assert_eq!(v.account["name"], "Member");
                                     assert_eq!(v.account["strong"], true);
+                                    v.receive(json!({"chrome": {"linked":false, "suggested":"b".repeat(32)}, "vault":false}),w,cx);
+                                }
+                                -16 => {
+                                    assert!(v.screen == ChromeLink && !v.proof);
+                                    assert!(!v.fields.contains_key("Extension link ID"));
+                                    shot(w, "link-folder");
+                                    let request = v.request("chrome-link", cx).unwrap();
+                                    assert_eq!(request["id"], "b".repeat(32));
+                                    assert_eq!(request["linkFolder"], true);
+                                    assert_eq!(request["items"], false);
+                                    v.proof = true;
+                                    cx.notify();
+                                }
+                                -15 => {
+                                    shot(w, "link-folder-access");
+                                    assert_eq!(v.request("chrome-link",cx).unwrap()["items"],true);
+                                    v.perform("manual-extension", w, cx);
+                                    assert!(!v.proof && v.fields.contains_key("Extension link ID"));
+                                    assert!(v.request("chrome-link",cx).unwrap()["linkFolder"].is_null());
                                     v.perform("chrome-status", w, cx)
                                 }
-                                -10 => {
+                                -14 => {
                                     assert!(v.screen == ChromeLink);
                                     assert_eq!(v.directory["linked"], false);
+                                    assert!(v.directory["revision"].is_string());
                                     v.field("Extension link ID", "a".repeat(32), false, w, cx);
+                                    let request = v.request("chrome-link", cx).unwrap();
+                                    assert_eq!(request["revision"],v.directory["revision"]);
+                                    assert_eq!(request["items"], false);
+                                    assert_eq!(request["strong"], false);
                                     v.proof = true;
                                     v.perform("chrome-link", w, cx)
                                 }
-                                -9 => {
+                                -13 => {
                                     assert_eq!(v.directory["secrets"], true);
+                                    assert_eq!(v.directory["values"], true);
+                                    assert!(v.proof && !v.fields.contains_key("Extension link ID"));
+                                    let request = v.request("chrome-link", cx).unwrap();
+                                    assert_eq!(request["updateLink"], true);
+                                    assert_eq!(v.request("chrome-unlink", cx).unwrap()["revision"],v.directory["revision"]);
+                                    assert_eq!(request["id"], "a".repeat(32));
+                                    assert_eq!(request["items"], true);
+                                    shot(w, "linked-extension");
+                                    let mut linked = v.directory.clone();
+                                    linked["values"] = false.into();
+                                    v.receive(json!({"chrome": linked, "vault": false}), w, cx);
+                                }
+                                -12 => {
+                                    assert!(
+                                        !v.proof && !v.fields.contains_key("Extension link ID")
+                                    );
+                                    shot(w, "legacy-link");
+                                    v.proof = true;
+                                    cx.notify();
+                                }
+                                -11 => {
+                                    let update = gpui_kit::base::test_support::find(
+                                        w,
+                                        &[],
+                                        &ElementId::from("chrome-link"),
+                                    )
+                                    .unwrap();
+                                    assert!(update.visible());
+                                    shot(w, "update-access");
                                     v.perform("chrome-unlink", w, cx)
                                 }
-                                -8 => {
+                                -10 => {
                                     assert_eq!(v.directory["linked"], false);
-                                    v.perform("back-chrome", w, cx)
+                                    v.perform("back-home", w, cx)
+                                }
+                                -9 => {
+                                    assert!(v.screen == Secrets && v.account["strong"] == true);
+                                    v.account["strong"] = false.into();
+                                    v.receive(json!({"rooms":[],"protectedRooms":true}), w, cx);
+                                }
+                                -8 => {
+                                    assert!(v.screen == NewVault);
+                                    let check = gpui_kit::base::test_support::find(
+                                        w,
+                                        &[],
+                                        &ElementId::from("rooms-passkey"),
+                                    )
+                                    .unwrap();
+                                    assert!(check.visible());
+                                    shot(w, "protected-rooms");
+                                    let config = PathBuf::from(
+                                        std::env::var_os("KITPASS_CONFIG_DIR").unwrap(),
+                                    );
+                                    std::fs::write(
+                                        config.parent().unwrap().join("proof-expired"),
+                                        "",
+                                    )
+                                    .unwrap();
+                                    v.perform("rooms-passkey", w, cx);
                                 }
                                 -7 => {
-                                    assert!(v.screen == Secrets && v.account["strong"] == true);
-                                    v.perform("rooms", w, cx)
+                                    assert!(v.screen == NewVault);
+                                    assert_eq!(v.auth, "passkey");
+                                    shot(w, "confirm-room");
+                                    v.perform("passkey-login", w, cx)
                                 }
                                 -6 => {
                                     assert!(v.screen == NewVault);
+                                    assert!(v.auth.is_empty() && v.account["strong"] == true);
                                     assert_eq!(v.directory["rooms"][0]["name"], "Personal");
                                     v.perform("lock", w, cx)
                                 }
@@ -122,22 +596,26 @@ fn main() {
                                 -4 => {
                                     assert!(v.screen == Secrets && v.session.is_null());
                                     assert_eq!(v.directory["entries"][0]["key"], "APPROVAL");
-                                    v.field(
-                                        "Search vaults and secrets",
-                                        "approval".into(),
-                                        false,
-                                        w,
-                                        cx,
-                                    );
+                                    v.field(FIND, "approval".into(), false, w, cx);
                                     v.perform("secret", w, cx)
                                 }
                                 -3 => {
                                     assert!(v.notice.contains("Waiting for Kitshn approval"));
-                                    v.perform("lock", w, cx);
-                                    assert!(v.directory.is_null());
+                                    if BACKGROUND_TEST {
+                                        keys = "cmd-l";
+                                    } else {
+                                        v.perform("lock", w, cx);
+                                    }
                                 }
                                 -2 => {
-                                    assert!(v.screen == Connect && v.locked);
+                                    assert!(
+                                        v.screen == Connect && v.locked && v.directory.is_null()
+                                    );
+                                    assert!(
+                                        v.session.is_null()
+                                            && v.fields.is_empty()
+                                            && v.account.is_null()
+                                    );
                                     v.perform("home", w, cx)
                                 }
                                 -1 => {
@@ -145,7 +623,7 @@ fn main() {
                                     let options = v.directory["vaults"].as_array().unwrap();
                                     assert_eq!(options.len(), 1);
                                     assert_eq!(options[0]["name"], "Shared logins");
-                                    assert!(v.fields.contains_key("Search vaults and secrets"));
+                                    assert!(v.fields.contains_key(FIND));
                                     v.selected = text(&options[0]["choice"]);
                                     v.perform("connect", w, cx)
                                 }
@@ -330,6 +808,10 @@ fn main() {
                             }
                             5 => {
                                 assert!(v.screen == Logins);
+                                let Hit::Login(i) = v.current_hit(cx).unwrap() else {
+                                    panic!("Missing new login")
+                                };
+                                assert_eq!(v.session["items"][i]["name"], "Native login");
                                 set("Search logins", "Native", v, w, cx)
                             }
                             6 => {
@@ -383,6 +865,22 @@ fn main() {
                     .unwrap();
                 if finished {
                     return;
+                }
+                for key in keys.split_whitespace() {
+                    cx.update(|w, cx| {
+                        assert!(!w.is_visible() && !w.is_window_active());
+                        w.refresh();
+                        w.draw(cx).clear(cx);
+                        w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                    })
+                    .unwrap();
+                }
+                if keys == "cmd-s x" {
+                    this.update_in(cx, |v, _, cx| {
+                        assert!(v.busy);
+                        assert_eq!(v.read("Content", cx), "River\nValley");
+                    })
+                    .unwrap();
                 }
             }
             panic!("The native test timed out");

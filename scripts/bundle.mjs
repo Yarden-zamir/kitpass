@@ -1,6 +1,14 @@
 import { promote } from "./package-check.mjs";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  copyFileSync,
+  cpSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import pkg from "../package.json" with { type: "json" };
 if (process.platform === "darwin") {
   const stage = mkdtempSync("dist/.bundle-");
   const app = stage + "/Kitpass.app",
@@ -41,6 +49,22 @@ if (process.platform === "darwin") {
     ["dist/kitpass", "MacOS/kitpass-cli"],
   ])
     copyFileSync(src, contents + "/" + dest);
+  // Use the signed resources as a reference for the standard unpacked folder.
+  const manifest = JSON.parse(
+    readFileSync("dist/extension/manifest.json", "utf8"),
+  );
+  if (
+    manifest.name === "Kitpass" &&
+    manifest.version === pkg.version &&
+    manifest.manifest_version === 3 &&
+    manifest.background?.service_worker === "worker.js" &&
+    !("key" in manifest) &&
+    manifest.host_permissions?.length === 0
+  ) {
+    cpSync("dist/extension", contents + "/Resources/Chrome", {
+      recursive: true,
+    });
+  }
   execFileSync("codesign", [
     "--force",
     "--sign",

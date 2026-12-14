@@ -37,6 +37,7 @@ login)
  if [ "$MODE" = cancel ]; then trap 'echo stopped > "$HOME/stopped"; exit 1' TERM; /bin/sleep 60; fi
  if [ "$MODE" = dependency ]; then echo 'kitshn login needs cloudflared, and it is not on PATH or in the usual folders.' >&2;exit 1;fi
  if [ "$MODE" = unjoined ]; then echo 'kitshn login --server https://sample.invalid' >&2;exit 1;fi
+ if [ "$MODE" = standalone ]; then echo 'no kitshn server named. Pass --server <url>' >&2; exit 1; fi
  if [ "$MODE" = invalid ]; then echo 'KITSHN_CLOUDFLARED names private-file' >&2;exit 1;fi
  if [ "$MODE" = wrong ]; then echo 'different account than your kitshn login' >&2;exit 1;fi
  if [ "$MODE" = timeout ]; then echo 'passkey login expired' >&2;exit 1;fi
@@ -93,6 +94,7 @@ try {
       },
     });
   assert.match((await probe("unjoined")).error, /Join this computer/);
+  assert.match((await probe("standalone")).error, /Join this computer/);
   assert.match((await probe("invalid")).error, /KITSHN_CLOUDFLARED/);
   assert.match((await probe("dependency")).error, /Install cloudflared/);
   assert.match((await probe("wrong")).error, /same account/);

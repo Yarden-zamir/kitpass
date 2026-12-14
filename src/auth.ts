@@ -90,7 +90,11 @@ export async function signIn(
     const lines = (tail + part).split("\n");
     tail = lines.pop()!.slice(-512);
     for (const line of lines) {
-      if (line.includes("login --server")) missingServer = true;
+      if (
+        line.includes("login --server") ||
+        line.includes("no kitshn server named")
+      )
+        missingServer = true;
       if (line.includes("KITSHN_CLOUDFLARED names")) badHelper = true;
       if (
         line.includes("cloudflared") &&

@@ -27,33 +27,45 @@ impl Kitpass {
             let mut panel=p.card().child(title(self.share_title.clone()))
        .child(p.muted(if d["live"]==true {"This Wire grants access to this login and future edits. This Wire excludes notes. The timer ends only this Wire."}else{"Kitshn stores a copy without notes. The timer ends this Wire only. Copies and other grants can remain."}));
             let members = d["members"].as_array().unwrap();
-            let query = self.read("Find a member", cx).to_lowercase();
+            let input = self.read("Find a member", cx);
+            let query = input.trim().to_lowercase();
+            let ambiguous = |m: &Value| {
+                members.iter().any(|other| {
+                    other["id"] != m["id"]
+                        && other["name"] == m["name"]
+                        && other["kind"] == m["kind"]
+                })
+            };
             let label = |m: &Value| {
                 let name = text(&m["name"]);
                 if members
                     .iter()
                     .any(|other| other["id"] != m["id"] && other["name"] == m["name"])
                 {
-                    format!("{name} ({})", text(&m["id"]))
+                    format!("{name} ({})", text(&m["kind"]))
                 } else {
                     name
                 }
             };
             let recipient = members.iter().find(|m| m["id"] == self.who);
             panel = panel.child(self.input("Find a member"));
+            let mut duplicate = false;
             for (i, m) in members
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| {
-                    format!("{} {}", text(&m["name"]), text(&m["id"]))
-                        .to_lowercase()
-                        .contains(&query)
+                    text(&m["name"]).to_lowercase().contains(&query) || m["id"] == input.trim()
+                })
+                .filter(|(_, m)| {
+                    let needs_id = ambiguous(m) && m["id"] != input.trim();
+                    duplicate |= needs_id;
+                    !needs_id
                 })
                 .take(4)
             {
                 let id = text(&m["id"]);
                 let mut line = row().child(
-                    p.muted(format!("{} · {}", label(m), text(&m["kind"])))
+                    p.muted(format!("{} · {}", text(&m["name"]), text(&m["kind"])))
                         .flex_1()
                         .min_w_0()
                         .truncate(),
@@ -79,6 +91,8 @@ impl Kitpass {
                             },
                             cx,
                         )
+                        .toggled(selected)
+                        .accessibility_label(format!("{verb} · {}", label(m)))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let target = if action == "who" {
                                 &mut v.who
@@ -95,6 +109,11 @@ impl Kitpass {
                     );
                 }
                 panel = panel.child(line);
+            }
+            if duplicate {
+                panel = panel.child(p.muted(
+                    "Several members share a name. Paste the member ID from Kitshn to choose one.",
+                ));
             }
             let mut timing = row();
             for span in ["15m", "1h", "24h"] {
@@ -207,6 +226,10 @@ impl Kitpass {
                     ),
             );
             let info = &d["info"];
+            if item["named"] == true && rows(&d["wires"]).iter().any(|wire| wire["key"] == key) {
+                panel =
+                    panel.child(p.muted(format!("Share reference {}", text(&item["reference"]))));
+            }
             if let Some(grants) = item["otherAccess"].as_array() {
                 for g in grants {
                     panel = panel.child(p.muted(text(g)));
@@ -311,13 +334,24 @@ impl Kitpass {
         }
         for (i, ask) in d["requests"].as_array().unwrap().iter().enumerate() {
             let id = text(&ask["id"]);
+            let operation = text(&ask["op"]);
+            let request = if let Some(key) = operation.strip_prefix("secrets.read.") {
+                let label = entries
+                    .iter()
+                    .find(|item| item["key"] == key)
+                    .and_then(|item| item["label"].as_str())
+                    .unwrap_or("a shared login");
+                format!("access to {label}")
+            } else {
+                "access in Kitshn".into()
+            };
             body = body.child(
                 p.card()
                     .child(title("Kitshn Inbox"))
                     .child(p.muted(format!(
                         "{} requests {} · Approver {}",
                         text(&ask["callerName"]),
-                        text(&ask["op"]),
+                        request,
                         text(&ask["approverName"])
                     )))
                     .child(

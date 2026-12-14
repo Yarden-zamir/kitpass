@@ -430,6 +430,19 @@ form,
 .gate .primary {
   margin-top: 0.3rem;
 }
+.gate .error {
+  position: static;
+  margin-top: 0;
+}
+.manual-link summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+.manual-link code {
+  display: block;
+  width: fit-content;
+  margin: 0.5rem 0;
+}
 .gate button:not(.icon) {
   min-height: 2.5rem;
 }
@@ -863,32 +876,348 @@ article .notes {
     transition: none !important;
   }
 }
-.gate.catalog {
-  align-items: start;
+.finder {
+  width: min(44rem, 100%);
+  margin: 0 auto;
+  padding: clamp(1rem, 6vh, 4rem) 1rem 1rem;
 }
-.gate.catalog > section {
-  width: min(40rem, 100%);
+.finder-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  border: var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--hard);
+  padding: 1.15rem 1.2rem 0.8rem;
   min-width: 0;
+}
+.finder .mast {
+  gap: 0.5rem;
+}
+.finder .mast > button,
+.finder .appearance > button {
+  min-height: 2rem;
+}
+.finder .finder-detail {
+  gap: 0.4rem;
+  flex-wrap: nowrap;
+}
+.finder-detail small {
+  flex: 1;
   overflow-wrap: anywhere;
 }
-.catalog input {
-  flex: 1;
-  min-width: 0;
+.finder-detail button {
+  flex: none;
+  padding: 0.3rem 0.5rem;
+  min-height: 1.8rem;
+  font-size: 0.82rem;
+}
+.finder-detail .icon {
+  background: var(--green);
+  color: black;
+  padding: 0.25rem;
+}
+.finder-search {
+  padding: 0.28rem 0.45rem 0.28rem 0.75rem;
+}
+.finder-search > svg {
+  color: var(--muted);
+}
+.finder-search input {
+  font-weight: 650;
+  font-size: 1.1rem;
+}
+.facets,
+.destination,
+.item-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.facets {
+  flex-wrap: wrap;
+}
+.facets button {
+  min-height: 1.8rem;
+  font-size: 0.82rem;
+  border-color: transparent;
+  color: var(--muted);
+  padding: 0.2rem 0.65rem;
+}
+.facets button[aria-pressed="true"] {
+  border-color: var(--border);
+  color: black;
+}
+.destination {
+  font: 500 0.76rem var(--mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.finder-results {
+  overflow: auto;
+  max-height: max(12rem, calc(88dvh - 17rem));
+  min-height: 0;
+  scroll-padding-block: 0.2rem;
+  overscroll-behavior: contain;
+}
+.finder-results:empty {
+  display: none;
 }
 .secret-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 0.75rem;
-  padding-top: 0.85rem;
-  border-top: var(--line);
+  padding: 0.6rem;
+  border: var(--line);
+  border-color: transparent;
+  border-radius: var(--radius);
 }
-.secret-row strong {
+.secret-row + .secret-row:not(.chosen) {
+  border-top-color: color-mix(in srgb, var(--border), transparent 85%);
+}
+.secret-row:hover {
+  background: var(--raised);
+}
+.finder .find-hit {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  transform: none;
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  padding: 0;
+  gap: inherit;
+  text-align: left;
+  line-height: 1.35;
+}
+.secret-row.chosen {
+  background: var(--raised);
+  border-color: var(--border);
+}
+.finding {
+  min-width: 0;
+  flex: 1;
+}
+.finding strong,
+.finding small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.finding strong {
   font: 700 0.95rem var(--mono);
 }
-.secret-row button {
-  flex: none;
+.finding small {
+  line-height: 1.25;
+  margin-top: 0.1rem;
 }
-.secret-row p {
+.token {
+  background: var(--toggle-on);
+  color: black;
+  border: var(--line);
+  border-radius: var(--radius);
+  width: 2rem;
+  aspect-ratio: 1;
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+.token.value {
+  background: var(--green);
+}
+.token.secret {
+  background: var(--pink);
+}
+.token.login {
+  background: var(--yellow);
+}
+.item-actions button {
+  min-height: 1.95rem;
+  padding: 0.25rem 0.6rem;
+  font-size: 0.8rem;
+}
+.item-actions button.icon {
+  padding: 0.28rem;
+}
+.finder footer {
+  justify-content: space-between;
+  font-size: 0.77rem;
+  border-top: var(--line);
+  padding-top: 0.6rem;
+}
+.finder .notice,
+.finder .error {
+  margin: 0;
+  position: static;
+  width: 100%;
   font-size: 0.85rem;
+  padding: 0.45rem 0.6rem;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+.finder .empty-state {
+  margin: 0.5rem 0;
+  padding: 1rem;
+  background: var(--raised);
+  border-radius: var(--radius);
+}
+.empty-state h2 {
+  margin-bottom: 0.3rem;
+}
+.item-editor {
+  border-top: var(--line);
+  padding-top: 1rem;
+}
+.item-editor fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.item-editor fieldset small:first-of-type {
+  margin-top: -0.55rem;
+  overflow-wrap: anywhere;
+}
+.item-editor fieldset strong {
+  overflow-wrap: anywhere;
+}
+.item-editor .segments button {
+  flex: 1;
+}
+@media (max-width: 560px) {
+  .finder {
+    padding: 0.6rem;
+  }
+  .finder-content {
+    gap: 0.55rem;
+    padding: 0.75rem;
+  }
+  .finder .finder-detail small {
+    font-size: 0.76rem;
+  }
+  .finder .finder-detail button {
+    font-size: 0.78rem;
+  }
+  .finder-search input {
+    font-size: 1rem;
+  }
+  .facets {
+    gap: 0.18rem;
+  }
+  .facets button {
+    padding: 0.22rem 0.37rem;
+    font-size: 0.78rem;
+  }
+  .secret-row {
+    gap: 0.43rem;
+    padding: 0.52rem 0.35rem;
+  }
+  .token {
+    width: 1.55rem;
+  }
+  .token svg,
+  .item-actions svg {
+    width: 0.94rem;
+    height: 0.94rem;
+  }
+  .finding strong {
+    font-size: 0.84rem;
+  }
+  .finding small {
+    font-size: 0.73rem;
+  }
+  .item-actions {
+    gap: 0.28rem;
+  }
+  .item-actions button {
+    font-size: 0.74rem;
+    padding: 0.25rem 0.42rem;
+    min-height: 1.84rem;
+  }
+  .finder footer {
+    font-size: 0.72rem;
+  }
+  .popup .finder {
+    padding: 0;
+    /* Give Chrome an intrinsic popup size before the first map arrives. */
+    height: 590px;
+  }
+  .popup .finder-content {
+    border: 0;
+    box-shadow: none;
+    min-height: 360px;
+    height: min(590px, 100dvh);
+    padding: 0.8rem;
+  }
+  .popup .finder-results {
+    max-height: 345px;
+  }
+  .popup .finder footer {
+    margin-top: auto;
+  }
+  .popup .item-editor {
+    overflow: auto;
+    padding: 0.65rem 0.2rem;
+  }
+}
+.contact-review {
+  gap: 0.55rem;
+  min-height: 0;
+  padding: 0.12rem;
+}
+.contact-review .source {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+}
+.contact-review p {
+  font-size: 0.85rem;
+}
+.contact-review bdi,
+.contact-review strong {
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+.contact-review .choices {
+  overflow: auto;
+  min-height: 3rem;
+  padding: 0.23rem;
+  display: flex;
+  gap: 0.34rem;
+  flex-direction: column;
+}
+.contact-review .choices label {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  align-items: center;
+}
+.contact-review select {
+  min-width: 0;
+  font: 600 0.85rem var(--sans);
+  padding: 0.35rem;
+  border: var(--line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  background: var(--surface);
+}
+.destination > span {
+  flex: 1;
+  min-width: 0;
+}
+.destination button {
+  font: 700 0.8rem var(--sans);
+  flex: none;
+  min-height: 1.8rem;
+  padding: 0.3rem 0.5rem;
+}
+.item-editor .input {
+  padding: 0.15rem 0.5rem;
+}
+.item-editor .input input {
+  background: transparent;
+}
+.item-editor .segments {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
 }

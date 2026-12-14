@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { store, request } from "./kitshn";
 import { endpoint, Problem, check } from "./model";
 import { unlock, type Vault, type DeviceBox } from "./vault";
@@ -71,7 +71,8 @@ export const shares = managed || process.env.KITPASS_SHARES || settings.shares;
 export const daemon = !!cardId;
 const origin = endpoint(process.env.KITPASS_URL ?? "http://127.0.0.1:18787");
 export const enforced = process.env.KITPASS_PASSKEY === "1";
-export let passkey = enforced || settings.passkey === true;
+export const vaultProof = enforced || settings.passkey === true;
+export let passkey = vaultProof;
 // Each companion handles one request. An explicit passkey session can
 // strengthen the saved preference for that request only.
 export function usePasskey(strong: unknown) {
@@ -126,19 +127,76 @@ export function kitshn() {
   check(executable, "Install Kitshn and join this computer to your server.");
   return { executable, path };
 }
+const opLimits = { timeout: 20000, maxBuffer: 16 * 1024 * 1024 };
+function command(name: string, strong: boolean) {
+  return ["op", name, "--input", "-", ...(strong ? ["--passkey"] : [])];
+}
+
+// Listing a narrow store can include readable plain values. The catalog
+// chooses when to request it and keeps only the key and type.
+type ReadResult = {
+  "state.read": import("./sharing").MapState;
+  "deploy.context": { stores: import("./catalog").Stores };
+  "secrets.list": { keys: { key: string; secret: boolean }[] };
+  "values.read": { value: string };
+};
+export function lookup<K extends keyof ReadResult>(
+  name: K,
+  strong: boolean,
+  ...args: K extends "secrets.list"
+    ? [{ cardId: string }]
+    : K extends "values.read"
+      ? [{ cardId: string; key: string }]
+      : []
+): Promise<ReadResult[K]> {
+  checkSettings();
+  const { executable, path } = kitshn();
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      executable,
+      command(name, strong),
+      { ...opLimits, env: { ...process.env, PATH: path } },
+      (error, stdout, stderr) => {
+        try {
+          resolve(
+            decode(name, strong, {
+              stdout,
+              stderr,
+              status: error ? (error.code ?? null) : 0,
+              error:
+                error && typeof error.code !== "number" ? error : undefined,
+            }),
+          );
+        } catch (failure) {
+          reject(failure);
+        }
+      },
+    );
+    child.stdin?.on("error", () => {}).end(JSON.stringify(args[0] ?? {}));
+  });
+}
+
 export function op(name: string, input: object, strong = passkey) {
   checkSettings();
-  const { executable } = kitshn();
-  const proc = spawnSync(
-    executable,
-    ["op", name, "--input", "-", ...(strong ? ["--passkey"] : [])],
-    {
-      input: JSON.stringify(input),
-      encoding: "utf8",
-      timeout: 20000,
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
+  const { executable, path } = kitshn();
+  const proc = spawnSync(executable, command(name, strong), {
+    input: JSON.stringify(input),
+    env: { ...process.env, PATH: path },
+    encoding: "utf8",
+    ...opLimits,
+  });
+  return decode(name, strong, proc);
+}
+function decode(
+  name: string,
+  strong: boolean,
+  proc: {
+    status: number | string | null;
+    stderr: string;
+    stdout: string;
+    error?: Error;
+  },
+) {
   if (proc.status === 3) {
     const link = proc.stderr?.match(
       /https:\/\/[a-z0-9.-]+(?::\d+)?\/ask\/[a-z0-9_-]+/i,
@@ -149,14 +207,17 @@ export function op(name: string, input: object, strong = passkey) {
   }
   if (proc.status !== 0) {
     const reason = proc.stderr ?? "";
-    if (reason.includes("login --server"))
+    if (
+      reason.includes("login --server") ||
+      reason.includes("no kitshn server named")
+    )
       throw new Problem("Join this computer to a Kitshn server first.");
     if (reason.includes("login --passkey")) throw new LoginRequired("passkey");
     if (
       reason.includes("not signed in to") ||
       reason.includes("your kitshn login to")
     )
-      throw new LoginRequired("login");
+      throw new LoginRequired(strong ? "passkey" : "login");
     if (proc.error)
       throw new Problem(
         "Kitshn did not respond. Check your connection and retry.",

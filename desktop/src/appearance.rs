@@ -1,3 +1,4 @@
+use gpui_kit::component::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 
 const FONTS: [&[u8]; 2] = [
@@ -166,7 +167,14 @@ impl Palette {
             .shadow(self.offset(4.))
     }
     fn muted(self, s: impl Into<SharedString>) -> Div {
-        div().text_sm().text_color(self.muted).child(s.into())
+        // The bundled variable face defaults to ExtraBold on macOS.
+        div()
+            .text_sm()
+            .when(cfg!(target_os = "macos"), |d| {
+                d.font_family(".SystemUIFont")
+            })
+            .text_color(self.muted)
+            .child(s.into())
     }
     fn sticker(self, s: impl Into<SharedString>, i: usize) -> Div {
         div()
@@ -201,7 +209,11 @@ impl Palette {
         let style = ButtonCustomVariant::new(cx)
             .color(bg)
             .foreground(fg)
-            .hover(bg)
+            .hover(if matches!(tone, Tone::Default) {
+                self.raised
+            } else {
+                bg
+            })
             .active(bg);
         Button::new(id)
             .label(label)
@@ -214,6 +226,44 @@ impl Palette {
             .font_weight(FontWeight::BOLD)
             .h(px(38.))
             .shadow(self.offset(3.))
+            .tooltip(tip)
+            .tooltip_show_delay(Duration::from_millis(300))
+    }
+    fn navigation(
+        self,
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        tip: &'static str,
+        selected: bool,
+        cx: &App,
+    ) -> Button {
+        let (bg, fg) = if selected {
+            (self.select, self.selected_text)
+        } else {
+            (self.raised, self.text)
+        };
+        let style = ButtonCustomVariant::new(cx)
+            .color(bg)
+            .foreground(fg)
+            .hover(if selected { bg } else { self.surface })
+            .active(bg);
+        Button::new(id)
+            .accessibility_label(label)
+            .custom(style)
+            .rounded(self.radius())
+            .text_color(fg)
+            .bg(bg)
+            .h(px(38.))
+            .border(self.width())
+            .border_color(if selected { self.border } else { self.raised })
+            .child(
+                row()
+                    .flex_1()
+                    .gap_2()
+                    .child(icon)
+                    .child(div().font_weight(FontWeight::BOLD).child(label)),
+            )
             .tooltip(tip)
             .tooltip_show_delay(Duration::from_millis(300))
     }
@@ -280,6 +330,7 @@ impl Kitpass {
                     },
                     cx,
                 )
+                .toggled(selected)
                 .flex_1()
                 .on_click(cx.listener(move |v, _, w, cx| {
                     v.set_appearance(
@@ -312,7 +363,8 @@ impl Kitpass {
                     },
                     cx,
                 )
-                .px_1()
+                .toggled(selected)
+                .px(px(4.))
                 .compact()
                 .flex_auto()
                 .on_click(cx.listener(move |v, _, w, cx| {
