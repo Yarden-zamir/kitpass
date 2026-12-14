@@ -69,101 +69,49 @@ impl Kitpass {
                 "Use the browser window that Kitshn opened. Return here after you approve.",
             ));
             if !attempt.code.is_empty() {
+                if self.account["name"].is_string() {
+                    panel = panel.child(p.muted(format!(
+                        "Current Kitshn Member · {}",
+                        text(if self.account["email"].is_string() {
+                            &self.account["email"]
+                        } else {
+                            &self.account["name"]
+                        })
+                    )));
+                }
                 panel = panel
-                    .child(p.muted("Approve only if the codes match."))
+                    .child(p.muted("Use the same account in both prompts. If the accounts differ, cancel and retry in the matching browser profile. Approve only if the codes match."))
                     .child(title(attempt.code.clone()));
             }
-            return panel.child(self.button("lock", "Cancel sign-in", false, cx));
+            return panel.child(self.button("cancel-login", "Cancel sign-in", false, cx));
         }
-        let connected = self.screen == Kitshn;
-        let a = &self.account;
-        let verified = a.is_object();
-        panel = panel.child(title(if connected && a["vault"].is_string() {
-            text(&a["vault"])
-        } else if connected {
-            "Open your vault".into()
-        } else {
-            "Welcome to Kitpass".into()
-        }));
-        if verified {
-            panel = panel.child(
-                p.surface().p_3().child(
-                    column()
-                        .gap_1()
-                        .child(div().font_weight(FontWeight::BOLD).child(format!(
-                            "{}  ·  {}",
-                            text(&a["name"]),
-                            text(&a["kind"])
-                        )))
-                        .child(p.muted(format!(
-                            "{}  ·  {}",
-                            text(&a["zone"]),
-                            if a["strong"] == true {
-                                "Kitshn passkey session"
-                            } else {
-                                "Kitshn session"
-                            }
-                        ))),
-                ),
-            );
-            if a["kind"] != "person" {
-                panel=panel.child(p.muted("Kitshn uses a non-person Member. Your environment can override browser sign-in."));
-            }
-            if a["paused"] == true {
-                panel = panel.child(p.muted("Kitshn is paused. Check again when access resumes."));
-            } else if connected {
-                panel = panel.child(self.button(
-                    "unlock",
-                    if self.require_passkey {
-                        "Use Kitshn passkey"
-                    } else {
-                        "Continue with Kitshn"
-                    },
-                    true,
-                    cx,
-                ));
-            } else {
-                panel = panel
-                    .child(self.button("catalog", "Browse Kitshn secrets", true, cx))
-                    .child(self.button("vaults", "Choose or create a vault", false, cx));
-                if a["strong"] == true {
-                    panel = panel.child(
-                        p.muted("A new vault connection will require a Kitshn passkey session."),
-                    );
-                }
-            }
-        } else if self.busy {
-            return panel.child(p.muted("Checking your Kitshn session…"));
-        } else {
-            panel=panel.child(p.muted("Sign in through your browser to browse secrets or save logins. Kitshn manages this computer’s session."));
-        }
-        if !self.require_passkey {
-            panel = panel.child(self.button("sign-in", "Sign in with Kitshn", !verified, cx));
-        }
-        panel = panel
-            .child(self.button(
-                "passkey-login",
-                if a["strong"] == true {
-                    "Renew passkey session"
-                } else {
-                    "Sign in with a passkey"
-                },
-                !verified && self.require_passkey,
-                cx,
-            ))
-            .child(self.button("account", "Check session", false, cx));
-        if !self.require_passkey && verified && a["strong"] != true {
-            panel = panel.child(self.button(
-                "check-passkey",
-                "Use existing passkey session",
-                false,
+        if self.locked {
+            return panel.child(title("Kitpass is locked")).child(self.button(
+                "home",
+                "Unlock Kitpass",
+                true,
                 cx,
             ));
         }
-        if self.screen == Connect && !self.route.is_empty() {
-            panel = panel.child(self.button("lock", "Back to vault", false, cx));
+        if self.busy {
+            return panel.child(title("Checking Kitshn…"));
         }
-        panel
+        if self.auth == "login" {
+            panel = panel
+                .child(title("Sign in to Kitshn"))
+                .child(p.muted("Use your Kitshn account to see your vaults and secrets."))
+                .child(self.button("sign-in", "Sign in with Kitshn", true, cx));
+        } else if self.auth == "passkey" {
+            panel = panel.child(title("Verify with Kitshn")).child(self.button(
+                "passkey-login",
+                "Confirm with passkey",
+                true,
+                cx,
+            ));
+        } else {
+            panel = panel.child(title("Kitshn unavailable"));
+        }
+        panel.child(self.button("home", "Check again", false, cx))
     }
     fn chrome_panel(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
@@ -226,7 +174,7 @@ impl Kitpass {
     fn new_vault_panel(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let rooms = self.directory["rooms"].as_array().unwrap();
-        let mut panel=p.card().w(px(470.)).child(row().justify_between().child(title("New login vault")).child(self.button("vaults","Back",false,cx)))
+        let mut panel=p.card().w(px(470.)).child(row().justify_between().child(title("New login vault")).child(self.button("home","Back",false,cx)))
             .child(p.muted("Choose a Room you control. Members with inherited control can read logins. Check each group in Kitshn."));
         for (i, room) in rooms.iter().enumerate() {
             let selected = room["choice"] == self.selected;

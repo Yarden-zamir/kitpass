@@ -5,12 +5,12 @@ import { popup } from "./browser";
 import { active, beforeSignIn } from "./session";
 
 export function SignIn({
-  children,
+  member,
   strong,
   verify,
   complete,
 }: {
-  children: React.ReactNode;
+  member?: string;
   strong: boolean;
   verify: (strong?: boolean) => void;
   complete: (result: { account?: Account; error?: string }) => void;
@@ -33,7 +33,9 @@ export function SignIn({
     if (attempt.current || starting.current) return;
     if (popup) {
       void chrome.tabs.create({
-        url: chrome.runtime.getURL("index.html?full"),
+        url: chrome.runtime.getURL(
+          "index.html?full" + (strong ? "&confirm" : ""),
+        ),
       });
       return;
     }
@@ -79,7 +81,11 @@ export function SignIn({
         <p role="status">Return here after you approve Kitshn sign-in.</p>
         {code && (
           <>
-            <p>Approve only if the codes match.</p>
+            <p>
+              Use {member || "the same account"} in both prompts. If the
+              accounts differ, cancel and retry in the matching browser profile.
+              Approve only if the codes match.
+            </p>
             <code>{code}</code>
           </>
         )}
@@ -96,7 +102,10 @@ export function SignIn({
     );
   return (
     <>
-      {children}
+      <h1>{strong ? "Confirm with a passkey" : "Sign in to Kitshn"}</h1>
+      {strong && (
+        <p>Use {member || "the same account"} in both browser prompts.</p>
+      )}
       {popup ? (
         <Button
           tip="Keep Kitpass open during browser sign-in."
@@ -105,33 +114,16 @@ export function SignIn({
           Open tab to sign in
         </Button>
       ) : (
-        <>
-          {!strong && (
-            <Button
-              tip="Start Kitshn browser sign-in."
-              onClick={() => start(false)}
-            >
-              Sign in with Kitshn
-            </Button>
-          )}
-          <Button
-            tip="Start or renew your Kitshn passkey session."
-            onClick={() => start(true)}
-          >
-            Sign in with a passkey
-          </Button>
-        </>
-      )}
-      {!strong && (
         <Button
-          tip="Check for a current Kitshn passkey session."
-          onClick={() => verify(true)}
+          className="primary"
+          tip="Continue in your browser."
+          onClick={() => start(strong)}
         >
-          Use existing passkey session
+          {strong ? "Confirm with passkey" : "Sign in with Kitshn"}
         </Button>
       )}
-      <Button tip="Check which Member Kitshn uses." onClick={() => verify()}>
-        Check session
+      <Button tip="Check Kitshn again." onClick={() => verify(false)}>
+        {strong ? "Back" : "Try again"}
       </Button>
     </>
   );

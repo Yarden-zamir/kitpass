@@ -5,6 +5,7 @@ import type { MapState } from "./sharing";
 
 export type Account = {
   name: string;
+  email?: string;
   kind: string;
   zone: string;
   paused: boolean;
@@ -13,11 +14,24 @@ export type Account = {
 };
 export function account(strong = passkey, vault?: string): Account {
   const state = op("state.read", {}, strong) as MapState;
+  return describeAccount(state, strong, vault);
+}
+export function describeAccount(
+  state: MapState,
+  strong: boolean,
+  vault?: string,
+): Account {
   const viewer = state.members.find((m) => m.id === state.viewer.memberId);
   check(viewer, "Kitshn could not confirm this Member. Check your connection.");
   const card = state.cards.find((c) => c.id === vault);
   return {
     name: state.viewer.name === viewer.id ? "Kitshn Member" : state.viewer.name,
+    email:
+      viewer.verifier === "person" &&
+      viewer.externalId?.includes("@") &&
+      !/[\s\p{Cc}\p{Cf}]/u.test(viewer.externalId)
+        ? viewer.externalId
+        : undefined,
     kind: viewer.verifier || "Member",
     zone: state.zone || "Kitshn",
     paused: state.pauseMode !== "off",
@@ -32,7 +46,6 @@ export async function signIn(
   strong: boolean,
   progress: (code: string) => void,
 ) {
-  strong ||= passkey;
   const { executable, path } = kitshn();
   const group = process.platform !== "win32";
   const child = spawn(executable, ["login", ...(strong ? ["--passkey"] : [])], {
@@ -44,7 +57,9 @@ export async function signIn(
     expired = false,
     cloudflared = false,
     missingServer = false,
-    badHelper = false;
+    badHelper = false,
+    mismatch = false,
+    challengeExpired = false;
   function stop() {
     if (cancelled) return;
     cancelled = true;
@@ -87,6 +102,9 @@ export async function signIn(
       )
         cloudflared = true;
       if (!strong || cancelled) continue;
+      if (line.includes("different account than your kitshn login"))
+        mismatch = true;
+      if (line.includes("passkey login expired")) challengeExpired = true;
       if (line.startsWith("kitshn: confirm your passkey in a browser"))
         confirm = true;
       const code = confirm && /^  code: ([A-Z0-9-]{4,32})\r?$/.exec(line);
@@ -106,6 +124,14 @@ export async function signIn(
   process.stdin.removeListener("end", stop);
   process.stdin.removeListener("data", stop);
   process.stdin.pause();
+  check(
+    success || !mismatch,
+    "The browser account differs from your Kitshn login. Use the same account in both prompts.",
+  );
+  check(
+    success || !challengeExpired,
+    "The code expired. Start again with the same account in both browser prompts.",
+  );
   check(!expired, "Sign-in timed out. Start again.");
   check(!cancelled, "Sign-in cancelled.");
   check(

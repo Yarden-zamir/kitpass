@@ -8,6 +8,7 @@ type Member = {
   name: string;
   kind: string;
   verifier: string | null;
+  externalId?: string | null;
   memberIds: string[];
 };
 type Wire = {
@@ -113,8 +114,24 @@ export function roomPath(map: MapState, id: string) {
 export function cardName(card: Card) {
   return card.name && card.name !== card.id ? card.name : "Untitled card";
 }
+export function identity(map: MapState) {
+  const viewer = map.members.find((m) => m.id === map.viewer.memberId);
+  return new Bun.CryptoHasher("sha256")
+    .update(
+      JSON.stringify([
+        process.env.KITSHN_SERVER,
+        map.zone,
+        map.viewer.memberId,
+        viewer?.verifier,
+        viewer?.externalId,
+      ]),
+    )
+    .digest("hex");
+}
 export function vaults(strong = passkey) {
-  const map = op("state.read", {}, strong) as MapState;
+  return visibleVaults(op("state.read", {}, strong), strong);
+}
+export function visibleVaults(map: MapState, strong: boolean) {
   check(
     map.pauseMode === "off",
     "Kitshn is paused. Try again after access resumes.",
@@ -144,15 +161,14 @@ export function vaults(strong = passkey) {
       const choice = new Bun.CryptoHasher("sha256")
         .update(
           JSON.stringify([
-            process.env.KITSHN_SERVER,
-            map.zone,
-            map.viewer.memberId,
+            identity(map),
             strong,
             card.id,
             room,
             name,
             owner,
             audience,
+            card.grants.filter(live),
           ]),
         )
         .digest("hex");

@@ -1,3 +1,5 @@
+import { home } from "./home";
+import { LoginRequired } from "./native";
 import { signIn } from "./auth";
 import { catalog, useSecret } from "./catalog";
 import { managed, daemon } from "./native";
@@ -55,6 +57,7 @@ import { connection, configure, trust, openDevice } from "./native";
 
 const help = `Kitpass · encrypted logins for Kitshn
 
+  kitpass home                 Show vaults and secret names for your current Member
   kitpass chrome EXTENSION_ID [--secrets]  Link Chrome, optionally across cards
   kitpass secrets [--passkey]  List visible Kitshn secrets and access
   kitpass secret "Room / Card" KEY [--passkey]  Pipe one secret or start a Kitshn Ask
@@ -171,8 +174,47 @@ async function main() {
     try {
       process.stdout.write(JSON.stringify(await desktop()));
     } catch (error) {
-      process.stdout.write(JSON.stringify({ error: message(error) }));
+      process.stdout.write(
+        JSON.stringify({
+          error: message(error),
+          auth: error instanceof LoginRequired ? error.method : undefined,
+        }),
+      );
     }
+    return;
+  }
+  if (
+    (!cmd && process.stdout.isTTY && !daemon && !process.env.KITPASS_URL) ||
+    cmd === "home"
+  ) {
+    check(!arg || arg === "--passkey", "Use kitpass home [--passkey].");
+    const page = home(arg === "--passkey");
+    console.log(
+      clean(
+        [page.account.name, page.account.kind, page.account.zone].join(" · "),
+      ),
+    );
+    for (const v of page.vaults)
+      console.log(
+        clean(
+          [
+            v.room + " / " + v.name,
+            v.owner ? "Login vault" : "Shared logins",
+            v.protected ? "Passkey" : v.connected ? "Connected" : "Available",
+          ].join("  "),
+        ),
+      );
+    for (const item of page.catalog?.entries ?? [])
+      console.log(
+        clean(
+          [item.room + " / " + item.card, item.key || "—", item.access].join(
+            "  ",
+          ),
+        ),
+      );
+    if (page.notice) console.error(page.notice);
+    if (!page.vaults.length && !page.catalog?.entries.length)
+      console.log("No visible vaults or secrets. Check your Kitshn Wires.");
     return;
   }
   if (!cmd || ["help", "-h", "--help"].includes(cmd)) return console.log(help);
@@ -550,6 +592,12 @@ try {
   await main();
 } catch (error) {
   console.error(message(error));
+  if (error instanceof LoginRequired)
+    console.error(
+      error.method === "passkey"
+        ? "Run kitshn login --passkey."
+        : "Run kitshn login.",
+    );
   process.exitCode = 1;
 } finally {
   reader?.close();

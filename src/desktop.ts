@@ -1,10 +1,19 @@
+import { homeCommand } from "./home";
 import { roomChoices, createVault } from "./setup";
 import { account } from "./auth";
 import { chromeLink, install } from "./chrome-host";
 import { catalogCommand, type CatalogCommand } from "./catalog";
-import { managed, passkey, connection, usePasskey } from "./native";
+import {
+  managed,
+  passkey,
+  connection,
+  usePasskey,
+  managedRoute,
+  LoginRequired,
+} from "./native";
 import {
   snapshot,
+  authority,
   commitManaged,
   summary,
   accessLost,
@@ -56,6 +65,7 @@ type Action = CatalogCommand & {
   action: string;
   route: string;
   grant: Grant;
+  viewer?: string;
   choice: string;
   strong: boolean;
   previewSite: boolean;
@@ -78,6 +88,8 @@ export async function desktop() {
   );
   const input: Action = JSON.parse(await Bun.stdin.text());
   const { action, pass, again, old, path, id } = input;
+  if (action === "home")
+    return homeCommand(input.strong, undefined, input.viewer);
   if (managed && action !== "chrome-link") usePasskey(input.strong);
   if (["catalog", "secret", "wire-request"].includes(action))
     return catalogCommand(input);
@@ -98,12 +110,9 @@ export async function desktop() {
         !process.env.KITPASS_URL,
       "Remove environment overrides first.",
     );
-    configure(
-      selectedVault(input.choice, input.strong),
-      undefined,
-      input.strong,
-    );
-    return { connected: true };
+    const selected = selectedVault(input.choice, input.strong);
+    configure(selected, undefined, input.strong);
+    return { connected: true, route: managedRoute(selected) };
   }
   if (managed && action === "status")
     return { exists: true, managed: true, passkey, route, sharing: true };
@@ -122,10 +131,20 @@ export async function desktop() {
   if (managed) {
     let checked = false;
     try {
+      if (action === "check-access") {
+        check(
+          authority().scope === input.scope,
+          "Kitshn access changed. Unlock again.",
+        );
+        return { access: true };
+      }
       const state =
-        action === "unlock" ? snapshot() : current(input.stamp ?? "");
+        action === "unlock"
+          ? snapshot(input.viewer)
+          : current(input.stamp ?? "");
       checked = true;
       if (action === "unlock") return summary(state);
+      if (action === "copy-draft") return { copyDraft: true };
       if (action === "stop-restore") return summary(stopRestore(state));
       if (action === "share" || action === "recipients")
         check(!state.restore, "Finish the interrupted restore before sharing.");
@@ -139,6 +158,7 @@ export async function desktop() {
     } catch (error) {
       return {
         error: message(error),
+        auth: error instanceof LoginRequired ? error.method : undefined,
         lock: action !== "unlock" && (!checked || accessLost(input.stamp)),
       };
     }

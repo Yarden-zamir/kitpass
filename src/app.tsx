@@ -1,5 +1,6 @@
 import { SignIn } from "./connection";
-import type { Account } from "./auth";
+import type { Home } from "./home";
+import { AuthNeeded } from "./browser";
 import type { Catalog } from "./catalog";
 import { native as sendNative, nativeVault, type ManagedView } from "./browser";
 import {
@@ -331,19 +332,36 @@ function App() {
   const [managed, setManaged] = useState<ManagedView>();
   const [catalog, setCatalog] = useState<Catalog>();
   const [secretQuery, filterSecrets] = useState("");
-  const [account, setAccount] = useState<Account>();
+  const [home, setHome] = useState<Home>();
+  const [auth, setAuth] = useState<"login" | "passkey">();
+  const account = home?.account;
+  const [locked, setLocked] = useState(false);
   function native<T>(action: string, fields: object = {}) {
     return sendNative<T>(action, {
       strong: managed?.passkey || account?.strong,
       ...fields,
     });
   }
-  async function verify(strong = account?.strong ?? false) {
-    setAccount(undefined);
-    const result = await sendNative<{ account: Account }>("account", {
-      strong,
-    });
-    setAccount(result.account);
+  async function verify(strong = false, viewer = home?.viewer) {
+    setLocked(false);
+    setAuth(undefined);
+    setHome(undefined);
+    setCatalog(undefined);
+    try {
+      const result = await sendNative<{ home: Home }>("home", {
+        strong,
+        viewer,
+      });
+      activity.current = Date.now();
+      await remember("home", "native");
+      setHome(result.home);
+      setCatalog(result.home.catalog);
+    } catch (error) {
+      if (error instanceof AuthNeeded && error.method === "passkey")
+        setHome(home);
+      else filterSecrets("");
+      throw error;
+    }
   }
   const [connection, setConnection] = useState<{
     vault?: string;
@@ -354,14 +372,31 @@ function App() {
   async function openManaged(expected?: string) {
     const result = await native<ManagedView>(
       "open",
-      expected ? { strong: expected.startsWith("passkey:") } : {},
+      expected
+        ? {
+            strong: expected.startsWith("passkey:"),
+            scope: expected.split(":").at(-1),
+          }
+        : {
+            viewer: home?.viewer,
+            strong: account?.strong || home?.vaults[0]?.protected,
+          },
     ).catch(async (error) => {
       if (expected) await lock();
+      else if (!(error instanceof AuthNeeded)) {
+        setCatalog(undefined);
+        setHome(undefined);
+        filterSecrets("");
+      }
       throw error;
     });
     if (expected && sessionId(result) !== expected) return lock();
     activity.current = Date.now();
     await remember(sessionId(result), "native");
+    setAuth(undefined);
+    setHome(undefined);
+    setCatalog(undefined);
+    filterSecrets("");
     setManaged(result);
     change(result.owner ? "vault" : "shared");
   }
@@ -452,6 +487,10 @@ function App() {
     try {
       await action();
     } catch (error) {
+      if (error instanceof AuthNeeded && !managed) {
+        setAuth(error.method);
+        return;
+      }
       if (error instanceof StaleVault) {
         if (nativeVault)
           try {
@@ -479,7 +518,9 @@ function App() {
   }
   async function currentAccess() {
     if (managed) {
-      const fresh = await native<ManagedView>("open").catch(() => null);
+      const fresh = await native<ManagedView>("open", {
+        scope: managed.scope,
+      }).catch(() => null);
       if (fresh?.stamp !== managed.stamp)
         throw new StaleVault("Kitshn access changed. Unlock again.");
       return;
@@ -518,8 +559,10 @@ function App() {
         const reason = sessionStorage.getItem("kitpass.lockReason");
         sessionStorage.removeItem("kitpass.lockReason");
         try {
-          if (scope) await openManaged(scope);
-          else await verify();
+          if (scope === null) setLocked(true);
+          else if (scope && scope !== "home") await openManaged(scope);
+          else
+            await verify(new URLSearchParams(location.search).has("confirm"));
           if (reason) E(reason);
         } catch (error) {
           if (!reason || error instanceof StaleVault) throw error;
@@ -548,10 +591,10 @@ function App() {
     });
   }, []);
   useEffect(() => {
-    if (!vault && !pending && !managed && !catalog) return;
+    if ((!vault && !pending && !managed && !catalog && !home) || auth) return;
     const expire = () => {
       if (Date.now() - activity.current >= timeout) {
-        if (extension && (managed || vault)) {
+        if (extension && (managed || vault || home)) {
           void lock(true);
           return true;
         }
@@ -562,12 +605,13 @@ function App() {
     function active(event: Event) {
       if (expire() || !event.isTrusted) return;
       activity.current = Date.now();
+      if (home) void remember("home", "native", true).catch(() => {});
       if (managed)
         void remember(sessionId(managed), "native", true).catch(() => {});
       if (extension && vault)
         void remember(vault.key, record!.principal!, true).catch(() => {});
       if (event instanceof KeyboardEvent) {
-        if (event.key === "Escape" && !busy)
+        if (event.key === "Escape" && !busy && !home)
           change(managed && !managed.owner ? "shared" : "vault");
         if ((event.metaKey || event.ctrlKey) && event.key === "k") {
           event.preventDefault();
@@ -594,7 +638,7 @@ function App() {
       window.removeEventListener("pointerdown", active);
       document.removeEventListener("visibilitychange", expire);
     };
-  }, [vault, busy, pending, managed, catalog]);
+  }, [vault, busy, pending, managed, catalog, home, auth]);
 
   function prepare({ vault, code }: { vault: Vault; code: string }) {
     activity.current = Date.now();
@@ -612,6 +656,21 @@ function App() {
     C("");
     await remember(next.key, record!.principal!);
   }
+  useEffect(() => {
+    if (!managed || busy) return;
+    let active = true;
+    function checkAccess() {
+      if (document.visibilityState !== "visible") return;
+      void native("check-access", { scope: managed!.scope }).catch(() => {
+        if (active) void lock();
+      });
+    }
+    document.addEventListener("visibilitychange", checkAccess);
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", checkAccess);
+    };
+  }, [managed, busy]);
   function authorize(pass: string, secret: string, again: string, file?: File) {
     void task(async () => {
       if (gate === "setup" || gate === "rekey") {
@@ -772,6 +831,7 @@ function App() {
       connection?.passkey,
   ) {
     void task(async () => {
+      if (!managed) return verify(strong);
       const result = await native<{ catalog: Catalog }>("catalog", {
         strong,
         scope: strong && !catalog?.strong ? undefined : catalog?.scope,
@@ -791,8 +851,14 @@ function App() {
       <span>Kitshn secrets</span>
     </Button>
   );
-  if (nativeVault && catalog) {
-    const rows = catalog.entries.filter((row) =>
+  if (nativeVault && !auth && (home || catalog)) {
+    const cards =
+      home?.vaults.filter((v) =>
+        (v.room + " / " + v.name)
+          .toLowerCase()
+          .includes(secretQuery.trim().toLowerCase()),
+      ) ?? [];
+    const rows = (catalog?.entries ?? []).filter((row) =>
       [row.room, row.card, row.cardId, row.key, row.access].some((value) =>
         value.toLowerCase().includes(secretQuery.trim().toLowerCase()),
       ),
@@ -815,57 +881,87 @@ function App() {
           </div>
           <fieldset disabled={busy}>
             <div className="row">
-              <h1>Kitshn secrets</h1>
-              <Button
-                tip="Close the list."
-                onClick={() => {
-                  setCatalog(undefined);
-                  filterSecrets("");
-                  N("");
-                  E("");
-                }}
-              >
-                Back
-              </Button>
+              <h1>
+                {home
+                  ? connection?.secrets
+                    ? "Vaults & secrets"
+                    : "Vault"
+                  : "Kitshn secrets"}
+              </h1>
+              {managed && (
+                <Button
+                  tip="Close the list."
+                  onClick={() => {
+                    setCatalog(undefined);
+                    filterSecrets("");
+                    N("");
+                    E("");
+                  }}
+                >
+                  Back
+                </Button>
+              )}
             </div>
             <p>
-              {catalog.displayName} ·{" "}
-              {catalog.strong ? "Passkey" : "Kitshn session"}
+              {account
+                ? [account.name, account.kind, account.zone].join(" · ")
+                : catalog?.displayName}
             </p>
-            <div className="row">
-              <input
-                type="search"
-                aria-label="Search secrets"
-                placeholder="Search secrets"
-                value={secretQuery}
-                onChange={(e) => filterSecrets(e.target.value)}
-              />
-              <Button
-                className="icon"
-                aria-label="Refresh secrets"
-                tip="Refresh access."
-                onClick={() => browse()}
-              >
-                <RefreshCw />
-              </Button>
-            </div>
-            {feedback}
-            {error && (
-              <Button
-                tip="Lock Kitpass to renew your session."
-                onClick={() => void lock()}
-              >
-                Back to sign-in
-              </Button>
+            {!catalog && !home?.notice ? null : (
+              <>
+                <div className="row">
+                  <input
+                    type="search"
+                    aria-label="Search secrets"
+                    ref={filter}
+                    placeholder={
+                      home ? "Search vaults and secrets" : "Search secrets"
+                    }
+                    value={secretQuery}
+                    onChange={(e) => filterSecrets(e.target.value)}
+                  />
+                  <Button
+                    className="icon"
+                    aria-label="Refresh secrets"
+                    tip="Refresh access."
+                    onClick={() => browse()}
+                  >
+                    <RefreshCw />
+                  </Button>
+                </div>
+              </>
             )}
-            {!catalog.entries.length ? (
+            {feedback}
+            {home?.notice && <p>{home.notice}</p>}
+            {cards.map((v) => (
+              <div key={v.choice} className="secret-row">
+                <div>
+                  <strong>{v.name}</strong>
+                  <p>{v.room}</p>
+                </div>
+                <Button
+                  className="primary"
+                  tip="Check access and open this vault."
+                  onClick={() => void task(() => openManaged())}
+                >
+                  {v.protected ? "Use passkey" : "Open vault"}
+                </Button>
+              </div>
+            ))}
+            {home && !home.vaults.length && (
               <p>
-                No visible secrets. Check your Kitshn Member and Wires. This
-                list excludes plain values and saved logins.
+                {connection?.vault
+                  ? "Check access to your linked vault in Kitpass desktop."
+                  : "Choose a vault in Kitpass desktop and link Chrome again to save logins."}
               </p>
-            ) : !rows.length ? (
-              <p>No matches.</p>
-            ) : null}
+            )}
+            {!cards.length &&
+              !rows.length &&
+              (secretQuery ? (
+                <p>No matches.</p>
+              ) : (
+                catalog && <p>No visible secrets.</p>
+              ))}
             {rows.map((row) => {
               const request = row.access === "View only";
               const proof = row.access.startsWith("Passkey");
@@ -897,8 +993,9 @@ function App() {
                               copy?: string;
                               notice?: string;
                             }>(request ? "wire-request" : "secret", {
-                              strong: catalog.strong,
-                              scope: catalog.scope,
+                              home: !managed,
+                              strong: catalog!.strong,
+                              scope: catalog!.scope,
                               access: row.access,
                               cardId: row.cardId,
                               secretKey: row.key,
@@ -929,14 +1026,6 @@ function App() {
                 </div>
               );
             })}
-            {!catalog.strong && (
-              <Button
-                tip="Check your Kitshn passkey session."
-                onClick={() => browse(true)}
-              >
-                Use passkey session
-              </Button>
-            )}
           </fieldset>
         </section>
       </main>
@@ -953,76 +1042,39 @@ function App() {
           </div>
           <fieldset disabled={busy}>
             {connection ? (
-              <SignIn
-                strong={connection.passkey}
-                verify={(strong) => void task(() => verify(strong))}
-                complete={(result) => {
-                  setAccount(result.account);
-                  E(result.error || "");
-                  N(
-                    result.account?.kind === "person"
-                      ? "Kitshn verified your session."
-                      : "",
-                  );
-                }}
-              >
-                <h1>
-                  {account?.vault ||
-                    (connection.vault ? "Open your vault" : "Kitshn secrets")}
-                </h1>
-                {account && (
-                  <>
-                    <p>
-                      <strong>
-                        {account.name} · {account.kind}
-                      </strong>
-                      <br />
-                      {account.zone} ·{" "}
-                      {account.strong
-                        ? "Kitshn passkey session"
-                        : "Kitshn session"}
-                    </p>
-                    {account.kind !== "person" && (
-                      <p>
-                        Kitshn uses a non-person Member. Your environment can
-                        override browser sign-in.
-                      </p>
-                    )}
-                    {account.paused ? (
-                      <p>Kitshn is paused. Check again when access resumes.</p>
-                    ) : (
-                      <>
-                        {connection.vault ? (
-                          <Button
-                            className="primary"
-                            tip="Check your Kitshn access."
-                            onClick={() => void task(() => openManaged())}
-                          >
-                            <Unlock />
-                            {connection.passkey
-                              ? "Use Kitshn passkey"
-                              : "Continue with Kitshn"}
-                          </Button>
-                        ) : (
-                          <p>
-                            To save logins, choose a vault in Kitpass desktop
-                            and link Chrome again.
-                          </p>
-                        )}
-                        {browseButton}
-                      </>
-                    )}
-                  </>
-                )}
-              </SignIn>
+              auth ? (
+                <SignIn
+                  strong={auth === "passkey"}
+                  member={account?.email || account?.name}
+                  verify={() => void task(() => verify(false))}
+                  complete={(result) => {
+                    if (!result.account)
+                      return E(result.error || "Sign-in failed.");
+                    void task(() => verify(result.account?.strong));
+                  }}
+                />
+              ) : busy ? (
+                <p>Checking Kitshn…</p>
+              ) : (
+                <>
+                  <h1>{locked ? "Kitpass is locked" : "Kitshn unavailable"}</h1>
+                  <Button
+                    className="primary"
+                    tip="Check current Kitshn access."
+                    onClick={() => void task(() => verify())}
+                  >
+                    {locked ? "Unlock Kitpass" : "Try again"}
+                  </Button>
+                </>
+              )
             ) : busy ? (
               <p>Checking Kitpass…</p>
             ) : (
               <>
                 <h1>Link Chrome</h1>
                 <p>
-                  Open Kitpass desktop. Select Link Chrome on the welcome
-                  screen. Paste this extension’s link ID there.
+                  Open Kitpass desktop. Select Link Chrome beside your vaults.
+                  Paste this extension’s link ID there.
                 </p>
                 <code>{chrome.runtime.id}</code>
                 <Button

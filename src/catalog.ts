@@ -1,6 +1,12 @@
 import { check, message } from "./model";
-import { ApprovalPending, op, passkey } from "./native";
-import { cardName, roomPath, live, type MapState } from "./sharing";
+import {
+  ApprovalPending,
+  op,
+  passkey,
+  enforced,
+  LoginRequired,
+} from "./native";
+import { identity, cardName, roomPath, live, type MapState } from "./sharing";
 
 type Entry = {
   cardId: string;
@@ -19,7 +25,9 @@ export type Catalog = {
 type Stores = Record<string, { secrets: string[] }>;
 export function catalog(proof = false): Catalog {
   const strong = passkey || proof === true;
-  const map = op("state.read", {}, strong) as MapState;
+  return catalogFor(op("state.read", {}, strong), strong);
+}
+export function catalogFor(map: MapState, strong: boolean): Catalog {
   const member = map.viewer.memberId;
   check(member && member !== "everyone", "Sign in to Kitshn first.");
   check(
@@ -154,9 +162,7 @@ export function catalog(proof = false): Catalog {
   const scope = new Bun.CryptoHasher("sha256")
     .update(
       JSON.stringify([
-        process.env.KITSHN_SERVER,
-        map.zone,
-        member,
+        identity(map),
         strong,
         entries.map(({ access, ...row }) => row),
       ]),
@@ -220,6 +226,7 @@ export function useSecret(
 
 export type CatalogCommand = {
   action: string;
+  home?: boolean;
   strong?: boolean;
   scope?: string;
   cardId?: string;
@@ -227,7 +234,13 @@ export type CatalogCommand = {
   access?: Entry["access"];
 };
 function perform(input: CatalogCommand) {
-  const list = catalog(input.strong);
+  const list =
+    input.home === true
+      ? catalogFor(
+          op("state.read", {}, enforced || input.strong === true),
+          enforced || input.strong === true,
+        )
+      : catalog(input.strong);
   if (input.action === "catalog") return { catalog: list };
   check(
     (input.action === "secret" || input.action === "wire-request") &&
@@ -259,6 +272,7 @@ export function catalogCommand(input: CatalogCommand) {
   } catch (error) {
     return {
       error: message(error),
+      auth: error instanceof LoginRequired ? error.method : undefined,
       lock: input.action !== "catalog" || !!input.scope,
     };
   }

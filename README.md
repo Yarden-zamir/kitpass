@@ -14,15 +14,17 @@ npm run build
 npm run build:desktop
 ```
 
-Open `dist/Kitpass.app` on macOS or start `dist/kitpass-desktop`. Use a computer that has joined your Kitshn server. Kitshn can use the daemon’s copy of `cloudflared` for browser sign-in. Kitpass checks the current Kitshn Member at startup. Check the name, Member type and server. A machine or integration identity can take precedence over a personal session.
+Open `dist/Kitpass.app` on macOS or start `dist/kitpass-desktop` on a computer that has joined Kitshn. With an active session, **Vaults & secrets** opens directly. Search by Room, vault, card or key. You can [use existing secrets](#browse-kitshn-secrets) without a vault. In a terminal, use `kitpass home`.
 
-If you need a session, choose **Sign in with Kitshn** or **Sign in with a passkey**. Complete the browser prompt. For a passkey, compare both codes before you approve. Return to Kitpass and check the Member. Use **Check session** after an external sign-in. If the browser never opens, check the default browser and `cloudflared`. The CLI fallback is `kitshn login` or `kitshn login --passkey`.
+If Kitshn needs a session, select **Sign in with Kitshn**. Complete the browser prompt. Check the Member, type and zone in Kitpass. A machine or integration identity can take precedence over a personal session. Kitpass never switches to the machine identity on its own.
 
-For existing Kitshn secrets, select **Browse Kitshn secrets**. You can skip vault setup. See [Browse Kitshn secrets](#browse-kitshn-secrets).
+**Use passkey** first checks for an active Kitshn passkey session. If Kitshn needs a new one, select **Confirm with passkey**. Match the codes before approval. Then select the item again. Kitpass does not automatically copy, fill or send an Ask after sign-in.
 
-For saved logins, select **Choose or create a vault**. Search by Room or vault name. To start a new vault, select **New login vault**. Choose a restricted Room you control. If Kitshn hides group members, verify access in Kitshn first. Review the control Wires, enter a name and select **Create empty vault**. Kitpass creates a card with only `values_meta`, previews off and no offline cache. It leaves Room permissions intact. If creation stops, check the Room before you retry.
+**If the browser says the login belongs to another account**, cancel the attempt in Kitpass. Use the account shown in Kitpass for both Kitshn prompts. Switch the Access account in the browser profile that Kitshn opens, then retry. The browser can show a mismatch while Kitshn still waits for approval. If the browser never opens, check the default browser and `cloudflared`. The CLI fallback is `kitshn login` or `kitshn login --passkey`.
 
-Check everyone who can access the vault. Select **Connect**, then **Continue with Kitshn** or **Use Kitshn passkey**. The CLI can connect to an existing vault.
+To save logins, select an existing vault or choose **New vault**. Choose a restricted Room you control. If Kitshn hides group members, verify access in Kitshn first. Review the control Wires, enter a name and select **Create empty vault**. Kitpass creates a card with only `values_meta`, previews off and no offline cache. It leaves Room permissions intact. If creation stops, check the Room before you retry.
+
+Check everyone who can access the vault. Select **Connect & open** to set the default vault, or **Open vault** for the current one. If you change the default, link Chrome again. The CLI can connect to an existing vault.
 
 ```sh
 ./dist/kitpass vaults
@@ -33,7 +35,9 @@ Check everyone who can access the vault. Select **Connect**, then **Continue wit
 
 Enter the number beside the vault name. Existing scripts can still pass a card ID to `connect`. For a new computer, sign in to Kitshn and select the same card. A recipient with access to a single login uses **Shared logins** or `kitpass shares`.
 
-To require a passkey, enforce it on the Kitshn Wires that grant access. Choose **Sign in with a passkey** or **Use existing passkey session** before you select the vault. The CLI equivalent is `kitshn login --passkey` followed by `./dist/kitpass connect --passkey`. This reuses the Kitshn passkey session. Unlock does not ask for a fresh fingerprint. Lock clears the Kitpass view and leaves Kitshn signed in.
+To require a passkey, enforce it on the Kitshn Wires that grant access. Select **Use passkey** on a protected item. The CLI equivalent is `kitshn login --passkey` followed by `./dist/kitpass connect --passkey`. This reuses the Kitshn passkey session. Unlock does not ask for a fresh fingerprint. Lock clears the Kitpass view and leaves Kitshn signed in.
+
+After a lock, choose **Unlock Kitpass**. The app waits for this action before it fetches your list again. A fresh app launch or browser session starts discovery again.
 
 The desktop, CLI and Chrome native host share `~/.kitpass/connection.json`. It holds the card ID and passkey preference. Use `KITPASS_CONFIG_DIR` for a separate profile or `KITPASS_VAULT` for a temporary card choice. The CLI calls the installed Kitshn executable under the current caller. It never adds `--as-machine`.
 
@@ -61,12 +65,12 @@ To add a palette, copy an entry in [themes.json](themes.json), give it a new ID 
 
 ## Browse Kitshn secrets
 
-Select **Browse Kitshn secrets** on desktop or **Kitshn secrets** in the default Chrome extension. Search by Room, card, key or access. The list uses the signed-in Kitshn Member. It excludes plain values and the reserved `KITPASS_` namespace. You can only copy raw secrets. Kitpass never fills them into a page.
+Use **Vaults & secrets** on desktop. In Chrome, opt in to cross-card access when you link the extension. Search by Room, card, key or access. The list uses the signed-in Kitshn Member. It excludes plain values and the reserved `KITPASS_` namespace. You can only copy raw secrets. Kitpass never fills them into a page.
 
 - **Copy secret** reads one key and copies its value.
 - **Request & copy** starts a Kitshn Ask if the Wire requires approval. After approval, select it again. A one-shot approval covers one read. Refresh never spends it.
 - **Copy request** drafts a message for the card owner. Send it yourself. View access alone cannot create an Ask. For a visible key, the message requests an approval Wire for that key alone. For a card with hidden keys, it requests permission to list names.
-- **Use passkey** reopens the list with your Kitshn passkey session. If the session expired, return to sign-in and choose **Sign in with a passkey**.
+- **Use passkey** reopens the list with your Kitshn passkey session. If the session expired, choose **Confirm with passkey**.
 
 ```sh
 kitpass secrets
@@ -82,7 +86,7 @@ Use the card name or its full Room path from `kitpass secrets`. Replace `trusted
 
 1. On macOS or Linux, open `chrome://extensions` and enable **Developer mode**.
 2. Choose **Load unpacked** and select `dist/extension`. Open the extension and select **Copy link ID**.
-3. In Kitpass desktop, lock the vault and select **Link Chrome**. Paste the ID from your own extension. Choose **Link extension**. Return to Chrome and choose **Try again**.
+3. In Kitpass desktop, select **Link Chrome** from **Vaults & secrets**. Paste the ID from your own extension. Choose **Link extension**. Return to Chrome and choose **Try again**.
 4. Pin Kitpass or press **Alt+Shift+K**. Unlock the vault. Use the expand button for CSV import, backups and account management.
 5. Select an account and press **Fill**. Check the form before you submit it.
 6. To save a password, enter it on the page. Choose **Save from page** before you submit. Review the login and confirm the change.

@@ -4,10 +4,11 @@ type Session = { key: string; until: number; principal: string };
 const serial = <T>(action: () => Promise<T>) =>
   navigator.locks.request("kitpass-session", action);
 const read = () =>
-  chrome.storage.session.get<{ session?: Session; epoch?: string }>([
-    "session",
-    "epoch",
-  ]);
+  chrome.storage.session.get<{
+    session?: Session;
+    epoch?: string;
+    locked?: boolean;
+  }>(["session", "epoch", "locked"]);
 const channel = new BroadcastChannel("kitpass-lock");
 let closed = false;
 let closing = false;
@@ -44,6 +45,7 @@ export async function lock(expiredOnly = false) {
       if (typeof document !== "undefined") closing = true;
       await chrome.storage.session.set({
         session: null,
+        locked: true,
         epoch: crypto.randomUUID(),
       });
       return true;
@@ -59,7 +61,7 @@ export async function beforeSignIn() {
   await serial(async () => {
     active();
     epoch = crypto.randomUUID();
-    await chrome.storage.session.set({ session: null, epoch });
+    await chrome.storage.session.set({ session: null, locked: true, epoch });
     await chrome.alarms.clear("lock");
     channel.postMessage("lock");
   });
@@ -77,7 +79,9 @@ export async function resume(principal: string) {
       state.session.until > Date.now()
     )
       return state.session.key;
-    if (state.session) await chrome.storage.session.remove("session");
+    if (state.session)
+      await chrome.storage.session.set({ session: null, locked: true });
+    if (principal === "native" && (state.locked || state.session)) return null;
   });
 }
 export async function remember(key: string, principal: string, renew = false) {
@@ -98,6 +102,9 @@ export async function remember(key: string, principal: string, renew = false) {
     }
     const until = Date.now() + timeout;
     await chrome.alarms.create("lock", { when: until });
-    await chrome.storage.session.set({ session: { key, principal, until } });
+    await chrome.storage.session.set({
+      locked: false,
+      session: { key, principal, until },
+    });
   });
 }

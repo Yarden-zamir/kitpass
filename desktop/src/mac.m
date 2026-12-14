@@ -116,7 +116,7 @@ void kp_install(void) {
        ]) {
     [workspace addObserverForName:name
                            object:nil
-                            queue:nil
+                            queue:NSOperationQueue.mainQueue
                        usingBlock:^(NSNotification *notification) {
                          lockVault();
                        }];
@@ -124,14 +124,14 @@ void kp_install(void) {
   [NSDistributedNotificationCenter.defaultCenter
       addObserverForName:@"com.apple.screenIsLocked"
                   object:nil
-                   queue:nil
+                   queue:NSOperationQueue.mainQueue
               usingBlock:^(NSNotification *notification) {
                 lockVault();
               }];
   [NSNotificationCenter.defaultCenter
       addObserverForName:NSApplicationWillTerminateNotification
                   object:nil
-                   queue:nil
+                   queue:NSOperationQueue.mainQueue
               usingBlock:^(NSNotification *notification) {
                 kp_clear();
               }];

@@ -23,6 +23,14 @@ export type ManagedView = {
   items: LoginSummary[];
   selected?: string;
 };
+export class AuthNeeded extends Problem {
+  constructor(
+    public method: "login" | "passkey",
+    message: string,
+  ) {
+    super(message);
+  }
+}
 export async function native<T>(
   action: string,
   fields: object = {},
@@ -35,12 +43,18 @@ export async function native<T>(
       ...fields,
     });
   } catch {
-    if (action !== "status" && action !== "open" && action !== "account")
+    if (
+      action !== "status" &&
+      action !== "open" &&
+      action !== "account" &&
+      action !== "home"
+    )
       throw new StaleVault("Kitpass disconnected.");
     throw new Problem("Check the Chrome link in Kitpass desktop.");
   }
   checkActive();
   if (result?.lock) throw new StaleVault(result.error);
+  if (result?.auth) throw new AuthNeeded(result.auth, result.error);
   check(result && !result.error, result?.error || "Check Kitshn access.");
   if (action === "status" || action === "open")
     check(

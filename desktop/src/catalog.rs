@@ -1,30 +1,44 @@
 impl Kitpass {
     fn catalog_panel(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let query = self.read("Search secrets", cx).trim().to_lowercase();
+        let query = self
+            .read("Search vaults and secrets", cx)
+            .trim()
+            .to_lowercase();
         let rows = self.directory["entries"].as_array().unwrap();
+        let home = self.directory["vaults"].is_array();
         let mut list = column()
             .child(
                 row()
                     .justify_between()
-                    .child(title("Kitshn secrets"))
+                    .child(title(if home {
+                        "Vaults & secrets"
+                    } else {
+                        "Kitshn secrets"
+                    }))
                     .child(
                         row()
-                            .child(self.button("catalog", "Refresh", false, cx))
-                            .child(self.button("cancel", "Back", false, cx)),
+                            .child(self.button(
+                                if home { "home" } else { "catalog" },
+                                "Refresh",
+                                false,
+                                cx,
+                            ))
+                            .when(!home, |s| s.child(self.button("cancel", "Back", false, cx))),
                     ),
             )
-            .child(p.muted(format!(
-                "{}   ·   {}   ·   Copy a request for the owner when you only have view access.",
-                text(&self.directory["displayName"]),
-                if self.directory["strong"] == true {
-                    "Passkey"
-                } else {
-                    "Kitshn session"
-                }
-            )))
+            .child(p.muted(if home {
+                format!(
+                    "{}  ·  {}  ·  {}",
+                    text(&self.account["name"]),
+                    text(&self.account["kind"]),
+                    text(&self.account["zone"])
+                )
+            } else {
+                text(&self.directory["displayName"])
+            }))
             .child(
-                Input::new(&self.fields["Search secrets"])
+                Input::new(&self.fields["Search vaults and secrets"])
                     .cleanable(true)
                     .bg(p.surface)
                     .border(p.width())
@@ -37,10 +51,104 @@ impl Kitpass {
                 self.notice.clone()
             }));
         }
-        if !self.notice.is_empty() && !self.busy && self.directory["strong"] != true {
-            list = list.child(self.button("lock", "Back to sign-in", false, cx));
+        if !self.busy && self.auth == "passkey" {
+            return list
+                .child(self.button("passkey-login", "Confirm with passkey", true, cx))
+                .child(self.button(
+                    if home { "cancel-proof" } else { "cancel" },
+                    "Back",
+                    false,
+                    cx,
+                ));
         }
         let mut count = 0;
+        if let Some(vaults) = self.directory["vaults"].as_array() {
+            for (i, card) in vaults.iter().enumerate() {
+                let room = text(&card["room"]);
+                let name = text(&card["name"]);
+                if !format!("{room} / {name}").to_lowercase().contains(&query) {
+                    continue;
+                }
+                count += 1;
+                let protected = card["protected"] == true;
+                let connected = card["connected"] == true;
+                let choice = text(&card["choice"]);
+                let readers = if card["owner"] == true {
+                    format!(
+                        "Access · {}",
+                        card["audience"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(text)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    "Shared logins".into()
+                };
+                let (action, label) = if protected {
+                    (
+                        if connected {
+                            "open-protected"
+                        } else {
+                            "catalog-passkey"
+                        },
+                        "Use passkey",
+                    )
+                } else if connected {
+                    ("unlock", "Open vault")
+                } else {
+                    ("connect", "Connect & open")
+                };
+                list = list.child(
+                    p.card()
+                        .gap_1()
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(
+                                    column()
+                                        .gap_1()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(p.muted(room))
+                                        .child(div().font_weight(FontWeight::BOLD).child(name)),
+                                )
+                                .child(
+                                    p.button(
+                                        ("vault", i),
+                                        label,
+                                        if connected {
+                                            "Open this vault."
+                                        } else {
+                                            "Make this your default vault and open it. Link Chrome again if you switch vaults."
+                                        },
+                                        if connected {
+                                            Tone::Action
+                                        } else {
+                                            Tone::Default
+                                        },
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |v, _, w, cx| {
+                                            if !v.busy {
+                                                v.selected = choice.clone();
+                                                v.perform(action, w, cx);
+                                            }
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(p.muted(readers)),
+                );
+            }
+            if vaults.is_empty() && query.is_empty() {
+                list =
+                    list.child(p.muted("No login vaults yet. Create one in a Room you control."));
+            }
+        }
         for (i, item) in rows.iter().enumerate() {
             if !["card", "cardId", "room", "key", "access"]
                 .iter()
@@ -120,9 +228,7 @@ impl Kitpass {
             list=list.child(p.card().child(title(if rows.is_empty(){"No visible secrets"}else{"No matches"}))
                 .child(p.muted(if rows.is_empty(){"Check your Kitshn Member and Wires. This list excludes plain values and saved logins."}else{"Search by Room, card, key or access."})));
         }
-        if self.directory["strong"] != true {
-            list = list.child(self.button("catalog-passkey", "Use passkey session", false, cx));
-        }
+
         list
     }
 }

@@ -10,7 +10,14 @@ import {
   type Login,
 } from "./model";
 import { managed, op, passkey } from "./native";
-import { cardName, context, keyPattern, readers, grantsLogin } from "./sharing";
+import {
+  identity,
+  cardName,
+  context,
+  keyPattern,
+  readers,
+  grantsLogin,
+} from "./sharing";
 import { backup, createDevice, unlock, managedBackupLimit } from "./vault";
 
 const restoreKey = "KITPASS_RESTORE";
@@ -20,9 +27,13 @@ const privateKey = (id: string) => "KITPASS_PRIVATE_" + id.slice(8);
 const backupKey = (id: string) => "KITPASS_BACKUP_" + id.toUpperCase();
 const digest = (data: unknown) =>
   new Bun.CryptoHasher("sha256").update(JSON.stringify(data)).digest("hex");
-function authority() {
+export function authority(viewer?: string) {
   check(managed, "Connect a Kitshn vault with kitpass connect.");
   const { map, card, wires } = context();
+  check(
+    !viewer || viewer === identity(map),
+    "Kitshn account changed. Refresh and review access.",
+  );
   const owner = card.grants.some(
     (g) =>
       g.leafId === map.viewer.memberId &&
@@ -41,10 +52,8 @@ function authority() {
     "Check the vault grant and your Kitshn passkey session.",
   );
   const scope = digest([
-    process.env.KITSHN_SERVER,
-    map.zone,
+    identity(map),
     card.id,
-    map.viewer.memberId,
     passkey,
     owner,
     readers(card),
@@ -82,8 +91,12 @@ function listKeys() {
   );
   return new Set(keys.filter((k) => k.secret).map((k) => k.key));
 }
-export function snapshot() {
-  const auth = authority();
+export function snapshot(viewer?: string, expectedScope?: string) {
+  const auth = authority(viewer);
+  check(
+    !expectedScope || expectedScope === auth.scope,
+    "Kitshn access changed. Unlock again.",
+  );
   const keys = auth.owner ? listKeys() : new Set<string>();
   const ids = [...keys].filter((id) => keyPattern.test(id)).sort();
   const names = ids.flatMap((id) =>

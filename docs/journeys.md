@@ -15,9 +15,14 @@ For each task, answer these questions before release.
 | State | Check session | Sign in or renew | Open or change data | Cancel, lock or restart |
 | --- | --- | --- | --- | --- |
 | Missing Kitshn or server | Show setup guidance | Report missing dependency | Keep closed | Check again |
-| No session or expired passkey | Show sign-in options | Start the chosen browser flow | Keep closed | Keep the saved connection |
+| Active session | Show vaults and secret names together | No browser prompt | Read values only on request | Lock clears the list |
+| No session | Offer Kitshn sign-in | Start only after a click | Keep closed | Keep the saved connection |
+| Protected item | Check for a current Kitshn passkey session | Show confirmation only if needed | Require a fresh action after browser approval | Return to discovery |
+| Machine or integration | Show the current Member type | Refuse personal passkey claims | Apply the caller’s Wires | Keep the caller unchanged |
+| Locked | Wait for explicit unlock | Keep the Kitshn login | Hide metadata and drafts | Fresh launch checks the current caller |
 | Browser open | Wait for result | Suppress repeats in this view | Keep closed | Drop the pipe and discard late replies |
-| Passkey challenge | Display only the comparison code | Wait for Kitshn | Keep closed | Remove code and stop the attempt |
+| Passkey challenge | Show the current account if known and the comparison code | Wait for Kitshn | Keep closed | Remove code and stop the attempt |
+| Different account | Discard the old list | Ask the user to check the browser profile | Do not replay the action | Start over with the current Member |
 | Denied, timed out or unverified | Retry a read | Offer a fresh attempt | Keep closed | No automatic replay |
 | Verified | Show actual Member, kind and zone | Invalidate other Chrome views before Chrome login | Check current access first | Keep Kitshn signed in |
 | Paused | Show Pause | A login cannot override Pause | Refuse | Recheck on return |

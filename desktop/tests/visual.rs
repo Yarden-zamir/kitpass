@@ -11,7 +11,7 @@ fn main() {
         let device = std::env::var_os("KITPASS_TEST_DEVICE").is_some();
         cx.spawn_in(w, async move |this, cx| {
             let mut step = if std::env::var_os("KITPASS_TEST_MANAGED").is_some() {
-                -12
+                -14
             } else {
                 0
             };
@@ -53,15 +53,40 @@ fn main() {
                                     .unwrap();
                             }
                             match step {
-                                -12 => {
+                                -14 => {
                                     assert!(v.screen == Connect);
                                     assert!(v.account.is_null());
-                                    assert!(v.notice.contains("Sign in with Kitshn"));
-                                    v.perform("passkey-login", w, cx);
+                                    assert_eq!(v.auth, "login");
+                                    v.perform("sign-in", w, cx);
                                     v.activity = Instant::now() - IDLE;
                                     assert!(!v.expire(w, cx));
                                 }
+                                -13 => {
+                                    assert!(v.screen == Secrets && v.session.is_null());
+                                    let home = PathBuf::from(
+                                        std::env::var_os("KITPASS_CONFIG_DIR").unwrap(),
+                                    );
+                                    std::fs::write(
+                                        home.parent().unwrap().join("proof-expired"),
+                                        "",
+                                    )
+                                    .unwrap();
+                                    v.field(
+                                        "Search vaults and secrets",
+                                        "PROOF".into(),
+                                        false,
+                                        w,
+                                        cx,
+                                    );
+                                    v.perform("catalog-passkey", w, cx)
+                                }
+                                -12 => {
+                                    assert_eq!(v.auth, "passkey");
+                                    assert_eq!(v.account["email"], "member@example.invalid");
+                                    v.perform("passkey-login", w, cx)
+                                }
                                 -11 => {
+                                    assert_eq!(v.read("Search vaults and secrets", cx), "PROOF");
                                     assert_eq!(v.account["name"], "Member");
                                     assert_eq!(v.account["strong"], true);
                                     v.perform("chrome-status", w, cx)
@@ -82,7 +107,7 @@ fn main() {
                                     v.perform("back-chrome", w, cx)
                                 }
                                 -7 => {
-                                    assert!(v.screen == Connect && v.proof);
+                                    assert!(v.screen == Secrets && v.account["strong"] == true);
                                     v.perform("rooms", w, cx)
                                 }
                                 -6 => {
@@ -91,14 +116,19 @@ fn main() {
                                     v.perform("lock", w, cx)
                                 }
                                 -5 => {
-                                    assert!(v.screen == Connect);
-                                    v.proof = true;
-                                    v.perform("catalog", w, cx)
+                                    assert!(v.screen == Connect && v.locked);
+                                    v.perform("home", w, cx)
                                 }
                                 -4 => {
                                     assert!(v.screen == Secrets && v.session.is_null());
                                     assert_eq!(v.directory["entries"][0]["key"], "APPROVAL");
-                                    v.field("Search secrets", "approval".into(), false, w, cx);
+                                    v.field(
+                                        "Search vaults and secrets",
+                                        "approval".into(),
+                                        false,
+                                        w,
+                                        cx,
+                                    );
                                     v.perform("secret", w, cx)
                                 }
                                 -3 => {
@@ -107,21 +137,25 @@ fn main() {
                                     assert!(v.directory.is_null());
                                 }
                                 -2 => {
-                                    assert!(v.screen == Connect);
-                                    v.proof = true;
-                                    v.perform("vaults", w, cx)
+                                    assert!(v.screen == Connect && v.locked);
+                                    v.perform("home", w, cx)
                                 }
                                 -1 => {
-                                    assert_eq!(v.vaults.len(), 1);
-                                    assert!(v.screen == VaultPicker);
-                                    assert_eq!(v.vaults[0]["name"], "Shared logins");
-                                    assert!(v.fields.contains_key("Search vaults or Rooms"));
-                                    v.selected = text(&v.vaults[0]["choice"]);
+                                    assert!(v.screen == Secrets && !v.locked);
+                                    let options = v.directory["vaults"].as_array().unwrap();
+                                    assert_eq!(options.len(), 1);
+                                    assert_eq!(options[0]["name"], "Shared logins");
+                                    assert!(v.fields.contains_key("Search vaults and secrets"));
+                                    v.selected = text(&options[0]["choice"]);
                                     v.perform("connect", w, cx)
                                 }
                                 0 => {
-                                    assert!(v.screen == Device || v.screen == Kitshn);
-                                    v.perform("unlock", w, cx)
+                                    if v.screen == Device {
+                                        v.perform("unlock", w, cx)
+                                    } else {
+                                        assert!(v.screen == Logins, "{}", v.notice);
+                                        v.perform("check-access", w, cx)
+                                    }
                                 }
                                 1 => {
                                     assert!(v.screen == Logins);

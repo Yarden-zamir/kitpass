@@ -1,9 +1,11 @@
+import { homeCommand } from "./home";
 import { account, signIn } from "./auth";
 import { catalogCommand } from "./catalog";
 // Only the explicitly registered Kitpass extension can use this host. No generic op forwarding.
-import { managed, passkey, shares, usePasskey } from "./native";
+import { managed, passkey, shares, usePasskey, LoginRequired } from "./native";
 import {
   snapshot,
+  authority,
   accessLost,
   summary,
   current,
@@ -105,6 +107,8 @@ function read(n: number) {
 type Command = {
   action: string;
   stamp: string;
+  viewer?: string;
+  scope?: string;
   key: string;
   entry: import("./model").Login;
   data: string;
@@ -113,9 +117,14 @@ type Command = {
 async function vaultCommand(input: Command) {
   check(managed, "Run kitpass connect first.");
   const { action, stamp, key } = input;
-  if (action === "vault.open") return summary(snapshot());
+  if (action === "vault.open")
+    return summary(snapshot(input.viewer, input.scope));
   let state;
   try {
+    if (action === "vault.check-access") {
+      check(authority().scope === input.scope, "Kitshn access changed.");
+      return { access: true };
+    }
     state = current(stamp);
   } catch (error) {
     return { error: message(error), lock: true };
@@ -203,6 +212,8 @@ export async function chromeHost(origin: string) {
           lock:
             input.action !== "vault.status" && input.action !== "vault.open",
         };
+      if ((managed || secrets) && input.action === "vault.home")
+        return homeCommand(input.strong, { secrets }, input.viewer);
       if (managed && input.action !== "vault.status") usePasskey(input.strong);
       if (secrets || managed) {
         if (input.action === "vault.account")
@@ -210,9 +221,7 @@ export async function chromeHost(origin: string) {
             account: account(passkey || input.strong === true, managed),
           };
         if (input.action === "vault.sign-in")
-          return await signIn(passkey || input.strong === true, (code) =>
-            send({ code }),
-          );
+          return await signIn(input.strong === true, (code) => send({ code }));
       }
       if (input.action === "vault.status" && (secrets || managed))
         return { vault: managed, passkey, secrets };
@@ -231,6 +240,7 @@ export async function chromeHost(origin: string) {
         } catch (error) {
           return {
             error: message(error),
+            auth: error instanceof LoginRequired ? error.method : undefined,
             lock:
               input.action !== "vault.open" &&
               input.action !== "vault.status" &&

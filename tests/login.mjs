@@ -38,6 +38,8 @@ login)
  if [ "$MODE" = dependency ]; then echo 'kitshn login needs cloudflared, and it is not on PATH or in the usual folders.' >&2;exit 1;fi
  if [ "$MODE" = unjoined ]; then echo 'kitshn login --server https://sample.invalid' >&2;exit 1;fi
  if [ "$MODE" = invalid ]; then echo 'KITSHN_CLOUDFLARED names private-file' >&2;exit 1;fi
+ if [ "$MODE" = wrong ]; then echo 'different account than your kitshn login' >&2;exit 1;fi
+ if [ "$MODE" = timeout ]; then echo 'passkey login expired' >&2;exit 1;fi
  if [ "$MODE" = failed ]; then exit 1; fi
  if [ "$MODE" = strong ]; then [ "$2" = --passkey ] && [ "$#" = 2 ]; else [ "$#" = 1 ]; fi;;
 op)
@@ -52,7 +54,7 @@ esac
   );
 }
 async function probe(mode) {
-  const strong = ["strong", "cancel"].includes(mode);
+  const strong = ["strong", "cancel", "wrong", "timeout"].includes(mode);
   const child = spawn(binary, ["--sign-in", ...(strong ? ["--passkey"] : [])], {
     env: { ...env, MODE: mode },
     timeout: 6000,
@@ -93,6 +95,8 @@ try {
   assert.match((await probe("unjoined")).error, /Join this computer/);
   assert.match((await probe("invalid")).error, /KITSHN_CLOUDFLARED/);
   assert.match((await probe("dependency")).error, /Install cloudflared/);
+  assert.match((await probe("wrong")).error, /same account/);
+  assert.match((await probe("timeout")).error, /code expired/);
   assert.match((await probe("failed")).error, /did not complete/);
   assert.match((await probe("expired")).error, /Sign in with Kitshn/);
   assert.match((await probe("cancel")).error, /cancelled/);
