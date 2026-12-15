@@ -30,6 +30,7 @@ enum Hit {
 }
 #[derive(PartialEq, Eq)]
 enum Selection {
+    Missing,
     Item(String, String, String),
     Login(String),
     Vault(String),
@@ -271,7 +272,9 @@ impl Kitpass {
                     return;
                 }
                 let action = if vault["protected"] == true {
-                    if connected {
+                    if self.directory["unlock"] == true {
+                        "confirm-access"
+                    } else if connected {
                         "open-protected"
                     } else {
                         "catalog-passkey"
@@ -296,20 +299,12 @@ impl Kitpass {
                 let access = &self.directory[list][i]["access"];
                 let action = if access == "View only" {
                     "wire-request"
+                } else if self.directory["unlock"] == true
+                    && matches!(access.as_str(), Some("Passkey" | "Passkey + Ask"))
+                {
+                    "confirm-access"
                 } else if self.finder.request {
-                    let load = access == "Load names";
-                    let card = text(&self.directory[list][i]["card"]);
-                    self.finder.filter = Filter::All;
-                    self.finder.reset();
-                    self.fields[FIND].update(cx, |s, cx| {
-                        s.set_value(card, w, cx);
-                        s.focus(w, cx);
-                    });
-                    if load {
-                        "load-names"
-                    } else {
-                        "catalog-passkey"
-                    }
+                    "load-names"
                 } else {
                     "secret"
                 };
@@ -339,9 +334,6 @@ impl Kitpass {
                 "Load names",
                 "Check this card. Kitshn includes readable plain values. Kitpass keeps only the names.",
             ),
-            Hit::Request(i) if self.directory["requests"][i]["access"] == "Passkey" => {
-                ("Use passkey", "List names with Kitshn passkey access.")
-            }
             Hit::Request(_) => (
                 "Copy request",
                 "Copy a request to see key names on this card.",
@@ -357,10 +349,10 @@ impl Kitpass {
                 ),
                 Some("Copy") => ("Copy", "Copy only this item from Kitshn."),
                 Some("Passkey + Ask") => (
-                    "Passkey & ask",
-                    "Use your passkey session to ask for access.",
+                    "Passkey, then ask",
+                    "Confirm with a passkey first. Choose Request & copy to ask.",
                 ),
-                _ => ("Use passkey", "Use your passkey session to copy this item."),
+                _ => ("Use passkey", "Confirm access before you copy this item."),
             },
         }
     }
@@ -569,7 +561,10 @@ impl Kitpass {
                 self.button(if home { "home" } else { "catalog" }, "Refresh", false, cx)
                     .icon(IconName::RefreshCw),
             );
-            if home && self.finder.filter == Filter::Vaults {
+            if home
+                && self.finder.filter == Filter::Vaults
+                && (self.directory["unlock"] != true || !rows(&self.directory["vaults"]).is_empty())
+            {
                 actions = actions.child(
                     self.button("rooms", "New vault", true, cx)
                         .icon(IconName::Plus),
@@ -593,7 +588,7 @@ impl Kitpass {
             return panel.child(
                 p.card()
                     .child(title("This item needs a passkey"))
-                    .child(p.muted("Your other items are still available."))
+                    .child(p.muted(self.passkey_account()))
                     .child(
                         row()
                             .child(self.button("passkey-login", "Confirm with passkey", true, cx))
@@ -631,7 +626,40 @@ impl Kitpass {
         if self.busy || !self.notice.is_empty() {
             panel = panel.child(self.feedback());
         }
+        if !logins && self.directory["unlock"] == true && self.finder.filter != Filter::Access {
+            if hits.is_empty() {
+                if self.busy {
+                    return panel;
+                }
+                return panel.child(
+                    p.card()
+                        .gap_3()
+                        .child(title(if self.read(field, cx).trim().is_empty() {
+                            "Passkey needed"
+                        } else {
+                            "No matches in visible items"
+                        }))
+                        .child(p.muted("Confirm with Kitshn to see protected items."))
+                        .child(p.muted(self.passkey_account()))
+                        .child(row().child(self.button(
+                            "confirm-access",
+                            "Confirm with passkey",
+                            true,
+                            cx,
+                        ))),
+                );
+            }
+            panel = panel.child(
+                row()
+                    .justify_between()
+                    .child(p.muted("Some items need a passkey."))
+                    .child(self.button("confirm-access", "Use passkey", false, cx)),
+            );
+        }
         if hits.is_empty() {
+            if home && self.directory["unavailable"] == true {
+                return panel;
+            }
             if !self.busy {
                 panel = panel.child(self.empty_results(
                     !self.read(field, cx).trim().is_empty(),
@@ -682,8 +710,25 @@ impl Kitpass {
             )
     }
 
+    fn passkey_account(&self) -> String {
+        self.account["email"]
+            .as_str()
+            .map(|email| format!("Use {email} in both browser prompts."))
+            .unwrap_or_else(|| "Use the same account in both browser prompts.".into())
+    }
     fn empty_results(&self, query: bool, home: bool, cx: &Context<Self>) -> Div {
         let p = self.palette;
+        if !query
+            && self.screen == Secrets
+            && self.finder.filter == Filter::All
+            && !rows(&self.directory["requests"]).is_empty()
+        {
+            return p
+                .card()
+                .child(title("Item names are hidden"))
+                .child(p.muted("Check which cards let you load names or request access."))
+                .child(row().child(self.button("card-access", "Open card access", true, cx)));
+        }
         let (heading, hint) = if query {
             (
                 "No matches",
@@ -718,9 +763,13 @@ impl Kitpass {
                     "No secrets yet",
                     "Choose New item to save an encrypted secret on a card you control.",
                 ),
+                Filter::All if !rows(&self.directory["destinations"]).is_empty() => (
+                    "No items yet",
+                    "Choose New item to save a secret or a plain value.",
+                ),
                 Filter::All => (
                     "No items yet",
-                    "Choose a vault or check which cards you can access.",
+                    "Create a login vault or check your access in Kitshn.",
                 ),
             }
         };

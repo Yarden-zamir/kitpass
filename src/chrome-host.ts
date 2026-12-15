@@ -326,14 +326,7 @@ export async function chromeHost(origin: string) {
       if ((managed || secrets) && input.action === "vault.home")
         return {
           connection: { vault: managed, passkey, secrets, values },
-          ...(await homeCommand(
-            input.strong,
-            { secrets, values },
-            input.viewer,
-            input.resume,
-            input.scope,
-            input.loadCard,
-          )),
+          ...(await homeCommand(input, { secrets, values })),
         };
       if (managed && input.action !== "vault.status") usePasskey(input.strong);
       if (secrets || managed) {

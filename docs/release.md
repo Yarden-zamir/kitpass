@@ -1,4 +1,4 @@
-# Kitpass 0.7 release checks
+# Kitpass 0.7.1 release checks
 
 **Use sample logins only.** Independent source reviews covered the site and managed designs. The managed review found gaps in desktop and Chrome lock behavior, large backups, restore retries and preview overrides. A second design review found additional problems with one-time approvals, access checks and partial writes. Local tests cover a single approved read, missing fingerprints, deployment changes, preview and capability restrictions, interrupted saves, oversized Chrome backups and restore cancellation. Live policy checks and an independent audit remain open.
 
@@ -8,7 +8,7 @@ Check the [user journeys](journeys.md) from a fresh installation and after sessi
 
 | Boundary          | What the tests check                                                                                                                                        | What remains                                                                                   |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Sign-in and setup | Direct discovery without password reads, simulated passkey handoff, cancellation, changed Member, persistent lock, protected Room selection, empty vault creation and Chrome linking | Real browser and passkey, server permissions and Chrome policy |
+| Sign-in and setup | Inherited Room grants, ordinary and protected items, silent reuse, expiry, simulated browser confirmation, cancellation, changed Member, persistent lock, protected Room selection, empty vault creation and Chrome linking | Personal browser and hardware passkey, server permissions and Chrome policy |
 | Secrets and values | Named items, isolated card errors, direct reads, Ask retry, private-card edits, passkey routes, Chrome opt-in and stale callers | Real approval delivery and cross-Member access changes |
 | Everyday use | One login read per copy, parallel discovery, text fields, address menus, React forms, changed destinations, concurrent Chrome views and idle drafts | Timing on remote installations and third-party form behavior |
 | Kitshn vaults     | Discovery, normal and passkey routes, per-key preview checks, session loss, real Chrome toolbar action, Wire updates, large backups and interrupted restore | Real passkey enrollment and independent server enforcement                                     |

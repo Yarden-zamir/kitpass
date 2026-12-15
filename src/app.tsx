@@ -2,7 +2,13 @@ import { SignIn } from "./connection";
 import type { Home } from "./home";
 import { AuthNeeded, LinkUnavailable } from "./browser";
 import type { Catalog, Entry } from "./catalog";
-import { Finder, type EditItem } from "./finder";
+import {
+  Finder,
+  useFinder,
+  itemId,
+  type FinderPosition,
+  type EditItem,
+} from "./finder";
 import {
   fillField,
   inspectField,
@@ -13,6 +19,8 @@ import {
 import { native as sendNative, nativeVault, type ManagedView } from "./browser";
 import {
   active as checkActive,
+  confirmInTab,
+  takeConfirmation,
   lock,
   nativeSession,
   remember,
@@ -343,9 +351,9 @@ function App() {
   const [starting, setStarting] = useState(nativeVault);
   const [managed, setManaged] = useState<ManagedView>();
   const [index, setIndex] = useState<LoginIndex>();
-  const [secretQuery, filterSecrets] = useState("");
+  const navigation = useFinder();
   const [home, setHome] = useState<Home>();
-  const [auth, setAuth] = useState<"login" | "passkey">();
+  const [auth, setAuth] = useState<"login" | "passkey" | "confirm">();
   const account = home?.account;
   const catalog = home?.catalog;
   const [locked, setLocked] = useState(false);
@@ -368,9 +376,8 @@ function App() {
     passive = false,
     loadCard?: string,
     retry = true,
-  ): Promise<void> {
+  ): Promise<Home> {
     setLocked(false);
-    setAuth(undefined);
     const session = await nativeSession();
     const cached = session?.view;
     const revision = session?.revision;
@@ -396,13 +403,16 @@ function App() {
       if (accepted === false && retry && !loadCard)
         return verify(strong, passive, undefined, false);
       activity.current = Date.now();
+      setAuth(undefined);
       setConnection(result.connection);
       setIndex(accepted === false ? undefined : verified);
       setManaged(undefined);
       setHome(result.home);
+      return result.home;
     } catch (error) {
       if (!(error instanceof AuthNeeded && error.method === "passkey")) {
-        filterSecrets("");
+        navigation.restore();
+        setAuth(undefined);
         setHome(undefined);
         setIndex(undefined);
         await remember("home", "native", false, undefined, {
@@ -438,7 +448,7 @@ function App() {
     setAuth(undefined);
     setHome(undefined);
     setIndex(undefined);
-    filterSecrets("");
+    navigation.restore();
     setManaged(result);
     if (createLogin && result.owner && !result.restoring) edit();
     else change(result.owner ? "vault" : "shared");
@@ -523,7 +533,7 @@ function App() {
     N("");
     H(next === "generator" ? generate(length, symbols) : "");
   }
-  async function task(action: () => Promise<void>) {
+  async function task(action: () => Promise<unknown>) {
     if (busy) return;
     B(true);
     E("");
@@ -557,8 +567,8 @@ function App() {
       B(false);
     }
   }
-  function challenge(method: "login" | "passkey") {
-    if (method === "passkey" && account && account.kind !== "person")
+  function challenge(method: "login" | "passkey" | "confirm") {
+    if (method !== "login" && account && account.kind !== "person")
       return E("A Kitshn passkey requires a person. Check the active Member.");
     change("vault");
     setManaged(undefined);
@@ -604,13 +614,22 @@ function App() {
         const reason = sessionStorage.getItem("kitpass.lockReason");
         sessionStorage.removeItem("kitpass.lockReason");
         try {
+          const confirm = new URLSearchParams(location.search).get("confirm");
+          if (confirm !== null) history.replaceState(null, "", "?full");
           if (session === null) {
             setConnection(await sendNative<Connection>("status"));
             setLocked(true);
           } else {
-            const confirm = new URLSearchParams(location.search).has("confirm");
-            if (confirm) history.replaceState(null, "", "?full");
-            await verify(confirm ? true : undefined, !confirm);
+            const handoff = confirm
+              ? await takeConfirmation(confirm)
+              : undefined;
+            const current = await verify(undefined, true);
+            // A popup hands off to a tab so its native connection survives
+            // browser sign-in. The URL alone never starts a login.
+            if (handoff && handoff.viewer === current.viewer) {
+              navigation.restore(handoff.position);
+              if (current.unlock) setAuth("passkey");
+            }
           }
           if (reason) E(reason);
         } catch (error) {
@@ -902,9 +921,44 @@ function App() {
       )}
     </>
   );
-  function browse(proof?: boolean, card?: Catalog["requests"][number]) {
+  function browse(
+    proof?: boolean,
+    card?: Catalog["requests"][number],
+    position?: FinderPosition,
+  ) {
     void task(async () => {
-      await verify(proof, proof === undefined, card?.cardId);
+      if (proof && !card && account?.kind !== "person") {
+        challenge("passkey");
+        return;
+      }
+      try {
+        const updated = await verify(proof, proof === undefined, card?.cardId);
+        if (card) {
+          const row = updated.catalog?.entries.find(
+            (e) => e.cardId === card.cardId,
+          );
+          navigation.setFacet("All");
+          if (catalog?.entries.length) navigation.search((q) => q || card.card);
+          navigation.setCursor(
+            row ? itemId(row.cardId, row.kind, row.key) : "",
+          );
+        }
+      } catch (error) {
+        if (
+          !proof ||
+          card ||
+          !(error instanceof AuthNeeded) ||
+          error.method !== "passkey" ||
+          account?.kind !== "person"
+        )
+          throw error;
+        if (popup && home && position) {
+          await confirmInTab(home.viewer, position);
+        } else {
+          challenge("confirm");
+        }
+        return;
+      }
       change("vault");
     });
   }
@@ -1043,8 +1097,7 @@ function App() {
         managed={index}
         page={page}
         busy={busy || starting}
-        query={secretQuery}
-        search={filterSecrets}
+        navigation={navigation}
         input={filter}
         refresh={browse}
         use={useItem}
@@ -1086,8 +1139,21 @@ function App() {
             {connection ? (
               auth ? (
                 <SignIn
-                  strong={auth === "passkey"}
+                  strong={auth !== "login"}
+                  startConfirmation={auth === "confirm"}
                   member={account?.email || account?.name}
+                  openConfirmation={
+                    home && auth !== "login"
+                      ? () =>
+                          void task(() =>
+                            confirmInTab(home.viewer, {
+                              query: navigation.query,
+                              facet: navigation.facet,
+                              cursor: navigation.cursor,
+                            }),
+                          )
+                      : undefined
+                  }
                   verify={() => void task(() => verify(false))}
                   complete={(result) => {
                     if (!result.account)

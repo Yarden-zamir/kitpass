@@ -99,8 +99,9 @@ impl Kitpass {
         if self.auth == "login" {
             panel = panel
                 .child(title("Sign in to Kitshn"))
-                .child(p.muted("Use your Kitshn account to see your vaults and secrets."))
-                .child(self.button("sign-in", "Sign in with Kitshn", true, cx));
+                .child(p.muted("Use a passkey to include protected items."))
+                .child(self.button("sign-in", "Sign in with Kitshn", true, cx))
+                .child(self.button("passkey-login", "Sign in with a passkey", false, cx));
         } else if self.auth == "passkey" {
             panel = panel.child(title("Verify with Kitshn")).child(self.button(
                 "passkey-login",

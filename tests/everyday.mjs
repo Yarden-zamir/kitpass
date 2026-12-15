@@ -52,6 +52,7 @@ const state = {
 };
 const keys = [...entries.keys()];
 const calls = [];
+let pauseOnProof = false;
 let pending = 0,
   parallel = 0;
 const fixture = createServer(async (req, res) => {
@@ -59,8 +60,10 @@ const fixture = createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks));
   const op = req.url.split("/").at(-1);
+  const proof = req.url.startsWith("/op/passkey/");
   calls.push({
     op,
+    proof,
     reads:
       body.keys?.length ??
       (op.endsWith(".read") && op !== "state.read" ? 1 : 0),
@@ -70,9 +73,12 @@ const fixture = createServer(async (req, res) => {
   await new Promise((resolve) => setTimeout(resolve, 40));
   pending--;
   let data;
-  if (op === "state.read") data = state;
+  if (op === "state.read")
+    data = proof && pauseOnProof ? { ...state, pauseMode: "pause" } : state;
   else if (op === "deploy.context")
     data = { stores: { daily: { secrets: keys, values: ["HOME_CITY"] } } };
+  else if (op === "secrets.list" && body.cardId === "guarded")
+    data = { keys: [{ key: "API_KEY", secret: true }] };
   else if (op === "secrets.list")
     data = {
       keys: keys.map((key) => ({
@@ -125,12 +131,17 @@ async function time(exe, label) {
     const start = performance.now();
     const { home } = await call({ action: "home" });
     assert.equal(home.vaults.length, 1);
+    if (exe === binary) assert.equal(home.unlock, false);
     timings.push(Math.round(performance.now() - start));
   }
   assert.equal(
     calls.reduce((n, c) => n + c.reads, 0),
     0,
   );
+  if (exe === binary) {
+    assert.equal(calls.length, 6);
+    assert(calls.every((c) => !c.proof));
+  }
   console.log(
     label,
     "discovery median",
@@ -170,9 +181,9 @@ async function time(exe, label) {
   if (exe !== binary) return;
   assert.equal(parallel, 2);
   assert.deepEqual(calls, [
-    { op: "state.read", reads: 0 },
-    { op: "secrets.list", reads: 0 },
-    { op: "secrets.read", reads: 1 },
+    { op: "state.read", reads: 0, proof: false },
+    { op: "secrets.list", reads: 0, proof: false },
+    { op: "secrets.read", reads: 1, proof: false },
   ]);
   const updated = JSON.parse(entries.get(account.id));
   entries.set(account.id, JSON.stringify({ ...updated, username: "changed" }));
@@ -209,6 +220,27 @@ async function time(exe, label) {
   assert.ok((await call(value)).lock);
   state.pauseMode = "off";
   assert.ok((await call({ ...value, secretKey: keys[0] })).lock);
+  // A stronger route must obey Pause too. Never request the protected index
+  // if the passkey probe reports a new Pause or a different account.
+  card.grants[0].needsPasskey = true;
+  pauseOnProof = true;
+  calls.length = 0;
+  const paused = await call({ action: "home" });
+  assert.match(paused.error, /paused/);
+  assert(!paused.home);
+  assert.deepEqual(
+    calls.filter((c) => c.proof).map((c) => c.op),
+    ["state.read"],
+  );
+  pauseOnProof = false;
+  state.members[0].verifier = "place";
+  calls.length = 0;
+  const machine = await call({ action: "home" });
+  assert.equal(machine.home.account.kind, "place");
+  assert.equal(machine.home.unlock, false);
+  assert(calls.every((c) => !c.proof));
+  state.members[0].verifier = "person";
+  card.grants[0].needsPasskey = false;
   const wrapper = join(root, "kitshn");
   const path = findKitshn();
   function findKitshn() {
@@ -217,14 +249,82 @@ async function time(exe, label) {
       .find((p) => existsSync(p));
   }
   assert.ok(path && !path.includes("'"));
-  writeFileSync(
-    wrapper,
-    "#!/bin/sh\nif [ \"$5\" = --passkey ]; then echo 'kitshn login --passkey' >&2; exit 1; fi\nexec '" +
-      path +
-      '\' "$@"\n',
-    { mode: 0o700 },
-  );
+  function failProof(op, expired = true) {
+    const condition = op ? ' && [ "$2" = ' + op + " ]" : "";
+    const reason = expired ? "kitshn login --passkey" : "unavailable";
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$5" = --passkey ]${condition}; then echo '${reason}' >&2; exit 1; fi
+exec '${path}' "$@"
+`,
+      { mode: 0o700 },
+    );
+  }
   env.PATH = root + ":" + env.PATH;
+  // A stale proof or an unavailable index must not block the ordinary
+  // HOME_CITY on an unrelated card. Never retry an explicit protected action.
+  state.cards.push({
+    ...card,
+    id: "guarded",
+    name: "Guarded",
+    capabilities: {},
+    grants: [
+      { ...card.grants[0], ops: ["secrets.read.*"], needsPasskey: true },
+    ],
+  });
+  for (const op of ["state.read", "deploy.context", "secrets.list"]) {
+    const expired = op === "secrets.list";
+    failProof(op, expired);
+    calls.length = 0;
+    const result = await call({ action: "home" });
+    assert.equal(result.home.account.strong, false);
+    assert.equal(result.home.unlock, true);
+    assert.deepEqual(
+      result.home.catalog.entries.map((e) => e.key),
+      ["HOME_CITY"],
+    );
+    assert(!calls.some((c) => c.reads || c.op === "secrets.list"));
+    assert.equal(
+      calls.filter((c) => c.op === "state.read" && !c.proof).length,
+      op === "state.read" ? 1 : 2,
+    );
+    if (expired) assert.equal(result.home.notice, "");
+    else assert.match(result.home.notice, /Refresh to try again/);
+    calls.length = 0;
+    const explicit = await call({ action: "home", strong: true });
+    assert(!calls.some((c) => !c.proof));
+    if (expired) assert.equal(explicit.auth, "passkey");
+    else assert(explicit.error || explicit.home.notice);
+  }
+  // A protected list can time out even though this card's ordinary secret
+  // wildcard still provides names. Distinguish a failed check from no keys.
+  state.cards[1].grants = [
+    { ...card.grants[0], ops: ["secrets.read.*"] },
+    { ...card.grants[0], ops: ["secrets.list"], needsPasskey: true },
+  ];
+  failProof("secrets.list", false);
+  calls.length = 0;
+  const fallback = await call({ action: "home" });
+  assert.equal(fallback.home.account.strong, false);
+  assert.match(fallback.home.notice, /Refresh to try again/);
+  assert.deepEqual(
+    fallback.home.catalog.entries.map((e) => e.key),
+    ["API_KEY", "HOME_CITY"],
+  );
+  assert.deepEqual(
+    calls.filter((c) => c.op === "secrets.list").map((c) => c.proof),
+    [false],
+  );
+  assert(!calls.some((c) => c.reads));
+  calls.length = 0;
+  assert.match(
+    (await call({ action: "home", strong: true })).error,
+    /passkey session/,
+  );
+  assert(calls.every((c) => c.proof));
+  state.cards.pop();
+  failProof("");
   const renew = await call({
     action: "home",
     strong: true,

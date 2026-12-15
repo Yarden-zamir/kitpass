@@ -120,6 +120,19 @@ let approved = false,
   emptyNarrow = false;
 let delayDiscovery, delayOpen;
 if (managed) state.cards.push(toolsCard, hidden, single);
+const protectedTools = {
+  ...toolsCard,
+  grants: [makeGrant(null, { needsPasskey: true, on: "room:kitshn" })],
+};
+const mixedListing = {
+  ...toolsCard,
+  id: "narrow",
+  name: "Narrow",
+  grants: [
+    makeGrant(["secrets.read.*", "values.read.*"]),
+    makeGrant(["secrets.list"], { needsPasskey: true }),
+  ],
+};
 const api = createServer(async (req, res) => {
   if (req.method !== "POST") return res.writeHead(404).end();
   const chunks = [];
@@ -158,6 +171,12 @@ const api = createServer(async (req, res) => {
     await delayDiscovery.promise;
   }
   if (op === "state.read") return ok(state);
+  if (
+    op === "deploy.context" &&
+    state.cards.includes(protectedTools) &&
+    !req.url.startsWith("/op/passkey/")
+  )
+    return ok({ stores: {} });
   if (op === "deploy.context")
     return ok({
       stores: {
@@ -352,6 +371,35 @@ async function command(cmd, args, vars, input = [], fail = false) {
 const cli = (args, input, fail) => command(binary, args, env, input, fail);
 try {
   if (managed) {
+    const executable = await command("/usr/bin/which", ["kitshn"], env);
+    assert(executable.startsWith("/") && !executable.includes("'"));
+    writeFileSync(
+      join(root, "kitshn"),
+      `#!/bin/sh
+if [ "$1" = login ]; then
+  if [ "$2" != --passkey ]; then echo ok > "$HOME/demo-session";exit 0;fi
+  echo private-output
+  echo "kitshn: confirm your passkey in a browser (desktop or phone):" >&2
+  echo "  code: DEMO-1234" >&2
+  /bin/sleep 1
+  /bin/rm -f "$HOME/proof-expired"
+  echo ok > "$HOME/demo-session"
+  exit 0
+fi
+if { [ "$KITPASS_TEST_MANAGED" = 1 ] || [ -f "$HOME/require-session" ]; } && [ ! -f "$HOME/demo-session" ]; then
+  echo "not signed in to example.invalid" >&2
+  exit 1
+fi
+if [ "$5" = --passkey ] && [ -f "$HOME/proof-expired" ]; then
+  echo "kitshn login --passkey" >&2
+  exit 1
+fi
+exec '${executable}' "$@"
+`,
+      { mode: 0o700 },
+    );
+    env.PATH = root + ":" + env.PATH;
+    writeFileSync(join(root, "proof-expired"), "");
     delete env.KITPASS_URL;
     delete env.KITPASS_CARD;
     delete env.KITPASS_SHARES;
@@ -417,11 +465,64 @@ try {
     assert.equal(secrets.get("CUSTOM"), "demo-secret");
     await cli(["delete-item", "Shared logins", "CUSTOM"], ["delete"]);
     assert.equal(secrets.size, 0);
+    rmSync(join(root, "proof-expired"));
     state.members[0].verifier = "machine";
     assert.match(await cli(["home", "--passkey"], [], true), /personal Kitshn/);
     state.members[0].verifier = "person";
     store.grants[0].needsPasskey = true;
+    const activeHome = await cli(["home"]);
+    assert.match(activeHome, /vault.example.invalid · Passkey/);
+    assert.match(activeHome, /Login vault  Available/);
+    assert.match(activeHome, /PROOF  secret  Copy/);
+    writeFileSync(join(root, "proof-expired"), "");
     assert.match(await cli(["home"]), /Login vault  Passkey/);
+    for (const cmd of ["update-item", "delete-item"])
+      assert.match(
+        await cli([cmd, "Shared logins", "HOME_CITY"], [], true),
+        /kitshn login --passkey/,
+      );
+    const originalCards = state.cards;
+    assert.match(
+      await cli(["update-item", "Build tools", "DIRECT"], [], true),
+      /one private card/,
+    );
+    state.cards = [toolsCard, single];
+    assert.match(
+      await cli(["add-item", "value"], [], true),
+      /No writable private cards/,
+    );
+    for (const cmd of ["update-item", "delete-item"])
+      assert.match(
+        await cli([cmd, "Release", "ONE"], [], true),
+        /one private card/,
+      );
+    state.cards = [
+      {
+        ...store,
+        grants: [
+          makeGrant(["*"], { needsPasskey: false }),
+          makeGrant(null, { needsPasskey: true }),
+        ],
+      },
+    ];
+    const checkHome = async () =>
+      JSON.parse(await cli(["--desktop"], [JSON.stringify({ action: "home" })]))
+        .home;
+    const limited = await checkHome();
+    assert(limited.unlock && !limited.vaults[0].owner);
+    rmSync(join(root, "proof-expired"));
+    const upgradedOwner = await checkHome();
+    assert(
+      upgradedOwner.account.strong &&
+        upgradedOwner.vaults[0].owner &&
+        upgradedOwner.catalog.destinations.length === 1,
+    );
+    state.cards[0].grants = [
+      makeGrant(["actions.run"], { needsPasskey: true }),
+    ];
+    assert.equal((await checkHome()).unlock, false);
+    state.cards = originalCards;
+    writeFileSync(join(root, "proof-expired"), "");
     store.grants[0].needsPasskey = false;
     assert.match(
       await cli(["secret", "tools", "LOCKED"], [], true),
@@ -456,6 +557,7 @@ try {
     );
     assert(!approved);
     assert.equal(calls.filter((c) => c.op === "secrets.read").length, 3);
+    rmSync(join(root, "proof-expired"));
     const reused = calls.length;
     assert.equal(
       await cli(["secret", "tools", "PROOF"]),
@@ -463,7 +565,11 @@ try {
     );
     assert.deepEqual(
       calls.slice(reused + 2).map((c) => c.path),
-      ["/op/passkey/state.read", "/op/passkey/secrets.read"],
+      [
+        "/op/passkey/state.read",
+        "/op/passkey/deploy.context",
+        "/op/passkey/secrets.read",
+      ],
     );
     assert.equal(
       await cli(["secret", "tools", "PROOF", "--passkey"]),
@@ -471,6 +577,7 @@ try {
     );
     assert(calls.slice(-3).every((c) => c.path.startsWith("/op/passkey/")));
     calls.length = 0;
+    writeFileSync(join(root, "proof-expired"), "");
     state.pauseMode = "pause";
     assert.match(await cli(["secrets"], [], true), /paused/);
     state.pauseMode = "off";
@@ -487,7 +594,7 @@ try {
       );
       assert.equal(calls.at(-1).op, "secrets.list");
       narrow.grants = [makeGrant([pattern], { needsPasskey: true })];
-      assert.match(await cli(["access"]), /Personal \/ Narrow  Passkey/);
+      assert.equal(await cli(["access"]), "Personal / Design  View only");
       assert.deepEqual(
         calls
           .slice(-2)
@@ -539,7 +646,8 @@ try {
       makeGrant(["secrets.read.LIMITED"]),
       makeGrant(["secrets.list"], { needsPasskey: true }),
     ];
-    assert.match(await cli(["access"]), /Narrow  Passkey/);
+    assert.equal(await cli(["access"]), "Personal / Design  View only");
+    assert.match(await cli(["secrets"]), /Narrow  LIMITED  Copy/);
     narrow.grants = [makeGrant(["secrets.list", "secrets.read.STALE"])];
     emptyNarrow = true;
     assert.equal(await cli(["secrets"]), expected);
@@ -565,6 +673,7 @@ try {
       strong: false,
     });
     assert.equal(options.length, 1);
+    rmSync(join(root, "proof-expired"));
     const owner = state.rooms[0].wires[0];
     const top = {
       id: "kitshn",
@@ -809,65 +918,73 @@ try {
     deny = false;
   } else assert.equal(value.format, 2);
   assert(!JSON.stringify(value).includes("sample"));
-  if (managed) {
-    const executable = await command("/usr/bin/which", ["kitshn"], env);
-    assert(executable.startsWith("/") && !executable.includes("'"));
-    writeFileSync(
-      join(root, "kitshn"),
-      `#!/bin/sh
-if [ "$1" = login ]; then
-  if [ "$2" != --passkey ]; then echo ok > "$HOME/demo-session";exit 0;fi
-  echo private-output
-  echo "kitshn: confirm your passkey in a browser (desktop or phone):" >&2
-  echo "  code: DEMO-1234" >&2
-  /bin/sleep 1
-  /bin/rm -f "$HOME/proof-expired"
-  echo ok > "$HOME/demo-session"
-  exit 0
-fi
-if [ "$KITPASS_TEST_MANAGED" = 1 ] && [ ! -f "$HOME/demo-session" ]; then
-  echo "not signed in to example.invalid" >&2
-  exit 1
-fi
-if [ "$5" = --passkey ] && [ -f "$HOME/proof-expired" ]; then
-  echo "kitshn login --passkey" >&2
-  exit 1
-fi
-exec '${executable}' "$@"
-`,
-      { mode: 0o700 },
-    );
-    env.PATH = root + ":" + env.PATH;
+  if (process.env.KITPASS_NATIVE) {
+    const visual = (extra = {}) =>
+      command(
+        "cargo",
+        [
+          "test",
+          "--manifest-path",
+          "desktop/Cargo.toml",
+          "--features",
+          "visual-tests",
+          "--test",
+          "visual",
+        ],
+        {
+          ...env,
+          KITPASS_TEST_CLI: binary,
+          KITPASS_TEST_SHARE: "1",
+          ...(managed
+            ? {
+                KITPASS_TEST_MANAGED: "1",
+                KITPASS_PASSKEY: "1",
+                KITPASS_CONFIG_DIR: join(root, "desktop"),
+              }
+            : {}),
+          KITPASS_SHOTS: process.env.KITPASS_SHOTS,
+          CARGO_HOME: process.env.HOME + "/.cargo",
+          RUSTUP_HOME: process.env.HOME + "/.rustup",
+          TMPDIR: process.env.TMPDIR,
+          ...extra,
+        },
+      );
+    if (managed && process.platform === "darwin") {
+      const cards = state.cards;
+      state.cards = [protectedTools];
+      const start = calls.length;
+      writeFileSync(join(root, "proof-expired"), "");
+      await visual({
+        KITPASS_PASSKEY: "0",
+        KITPASS_TEST_CONFIRM: "1",
+        KITPASS_CONFIG_DIR: join(root, "confirm"),
+      });
+      assert(
+        calls
+          .slice(start)
+          .every((c) => ["state.read", "deploy.context"].includes(c.op)),
+      );
+      const narrowStart = calls.length;
+      state.cards = [store, mixedListing];
+      rmSync(join(root, "proof-expired"), { force: true });
+      await visual({
+        KITPASS_VAULT: store.id,
+        KITPASS_PASSKEY: "0",
+        KITPASS_TEST_NARROW: "1",
+        KITPASS_CONFIG_DIR: join(root, "narrow"),
+      });
+      assert.deepEqual(
+        calls
+          .slice(narrowStart)
+          .filter((c) => !["state.read", "deploy.context"].includes(c.op))
+          .map((c) => [c.card, c.path]),
+        [["narrow", "/op/passkey/secrets.list"]],
+      );
+      rmSync(join(root, "demo-session"));
+      state.cards = cards;
+    }
+    await visual();
   }
-  if (process.env.KITPASS_NATIVE)
-    await command(
-      "cargo",
-      [
-        "test",
-        "--manifest-path",
-        "desktop/Cargo.toml",
-        "--features",
-        "visual-tests",
-        "--test",
-        "visual",
-      ],
-      {
-        ...env,
-        KITPASS_TEST_CLI: binary,
-        KITPASS_TEST_SHARE: "1",
-        ...(managed
-          ? {
-              KITPASS_TEST_MANAGED: "1",
-              KITPASS_PASSKEY: "1",
-              KITPASS_CONFIG_DIR: join(root, "desktop"),
-            }
-          : {}),
-        KITPASS_SHOTS: process.env.KITPASS_SHOTS,
-        CARGO_HOME: process.env.HOME + "/.cargo",
-        RUSTUP_HOME: process.env.HOME + "/.rustup",
-        TMPDIR: process.env.TMPDIR,
-      },
-    );
   state.pauseMode = "pause";
   await cli(["share", id], ["friend", "15m", "approver", "yes", "share"], true);
   assert.equal(secrets.size, managed ? 2 : process.env.KITPASS_NATIVE ? 1 : 0);
@@ -1009,9 +1126,56 @@ exec '${executable}' "$@"
         values: false,
         passkey: false,
       });
+      const protectedGrant = toolsCard.grants[3];
+      toolsCard.grants[3] = makeGrant(
+        ["values.read.HOME_CITY", "secrets.read.KITPASS_" + "A".repeat(32)],
+        { needsPasskey: true },
+      );
+      const narrowStart = calls.length;
+      const narrowLink = await host({ action: "vault.home" });
+      assert.equal(narrowLink.home.unlock, false);
+      assert.equal(narrowLink.home.account.strong, false);
+      assert(
+        !calls
+          .slice(narrowStart)
+          .some((c) => c.path.startsWith("/op/passkey/")),
+      );
+      toolsCard.grants[3] = protectedGrant;
+      state.cards.push({
+        ...toolsCard,
+        id: "narrow",
+        name: "Narrow",
+        grants: [
+          makeGrant(["secrets.read.*"]),
+          makeGrant(["values.read.*"], { needsPasskey: true }),
+        ],
+      });
+      const beforeMixed = calls.length;
       const discover = await host({ action: "vault.home" });
       assert.equal(discover.home.vaults.length, 0);
       assert(!discover.home.catalog.entries.some((e) => e.kind === "value"));
+      assert(
+        discover.home.catalog.entries.some(
+          (e) => e.key === "LIMITED" && e.access === "Copy",
+        ),
+      );
+      assert(
+        !discover.home.catalog.requests.some((r) => r.cardId === "narrow"),
+      );
+      assert.deepEqual(
+        calls
+          .splice(beforeMixed)
+          .map((c) => c.path)
+          .sort(),
+        [
+          "/op/deploy.context",
+          "/op/passkey/deploy.context",
+          "/op/passkey/state.read",
+          "/op/secrets.list",
+          "/op/state.read",
+        ],
+      );
+      state.cards.pop();
       assert(
         (
           await host({
@@ -1056,9 +1220,24 @@ exec '${executable}' "$@"
         (await host({ action: "vault.catalog" })).error,
         /Link this extension again/,
       );
+      await cli(["connect", "shared"]);
+      await cli(["chrome", id]);
+      const limitedStart = calls.length;
+      const limited = await host({ action: "vault.home" });
+      assert.equal(limited.home.account.strong, false);
+      assert.equal(limited.home.unlock, false);
+      assert.equal(limited.home.catalog, undefined);
+      assert.deepEqual(
+        calls.slice(limitedStart).map((c) => c.path),
+        ["/op/state.read"],
+      );
+      await cli(["connect", "shared", "--passkey"]);
       await cli(["chrome", id]);
       const before = calls.length;
+      writeFileSync(join(root, "proof-expired"), "");
       const linked = await host({ action: "vault.home" });
+      assert.equal(linked.home.unlock, true);
+      rmSync(join(root, "proof-expired"));
       assert.equal(linked.home.vaults.length, 1);
       assert.equal(linked.home.vaults[0].protected, true);
       assert.equal(linked.home.catalog, undefined);
@@ -1457,11 +1636,241 @@ exec '${executable}' "$@"
           );
           const finderUrl =
             "chrome-extension://" + extensionId + "/index.html?full";
+          const allCards = state.cards;
+          const expired = join(root, "proof-expired");
+          state.cards = [protectedTools];
+          const requireSession = join(root, "require-session");
+          rmSync(join(root, "demo-session"), { force: true });
+          writeFileSync(requireSession, "");
+          await full.goto(finderUrl);
+          await wait("Sign in to Kitshn");
+          await shot("chrome-sign-in");
+          await click("Sign in with a passkey");
+          await wait("DEMO-1234");
+          await wait("vault.example.invalid · Passkey");
+          await wait("PLAIN");
+          rmSync(requireSession);
+          // Proof can expire between rendering a row and acting on it.
+          // A popup must keep its selection through the separate confirmation
+          // tab without replaying either the copy or the value-bearing list.
+          for (const load of [false, true]) {
+            state.cards = load ? [store, mixedListing] : [protectedTools];
+            rmSync(expired, { force: true });
+            await full.goto(finderUrl.split("?")[0]);
+            await wait("vault.example.invalid · Passkey");
+            const facet = load ? "Access" : "Values";
+            const query = load ? "Narr" : "PLAIN";
+            await click(facet);
+            await full.getByRole("searchbox").fill(query);
+            await wait(load ? "Load names" : "Copy value");
+            writeFileSync(expired, "");
+            await click(load ? "Load names" : "Copy value");
+            await wait("Confirm with a passkey");
+            const opened = ctx.waitForEvent("page");
+            await click("Open tab to confirm");
+            const next = await opened;
+            await next
+              .getByRole("button", { name: "Back", exact: true })
+              .click();
+            await next
+              .getByRole("button", { name: facet, exact: true, pressed: true })
+              .waitFor();
+            assert.equal(await next.getByRole("searchbox").inputValue(), query);
+            if (load)
+              assert.equal(
+                await next.locator(".chosen strong").innerText(),
+                "Narrow",
+              );
+            else assert.equal(await next.locator(".chosen").count(), 0);
+            await next.close();
+          }
+          state.cards = [protectedTools];
+          writeFileSync(expired, "");
+          await full.goto(finderUrl);
+          await wait("Passkey needed");
+          await wait("member@example.invalid");
+          assert.equal(await full.locator(".secret-row").count(), 0);
+          assert.equal(
+            await full
+              .getByText("Confirm with passkey", { exact: true })
+              .count(),
+            1,
+          );
+          assert.doesNotMatch(
+            await full.locator("body").innerText(),
+            /No items|No matches|0 results|New vault|APPROVAL|PLAIN|Access/,
+          );
+          await shot("chrome-passkey-needed");
+          await full.setViewportSize({ width: 390, height: 590 });
+          await full.goto(finderUrl.split("?")[0]);
+          await wait("Open tab to confirm");
+          await shot("popup-passkey-needed");
+          assert(
+            await full.evaluate(
+              () =>
+                document.body.scrollWidth <= innerWidth &&
+                document
+                  .querySelector(".confirm-access button")
+                  .getBoundingClientRect().bottom < innerHeight,
+            ),
+          );
+          await click("Values");
+          await full.getByRole("searchbox").fill("PLAIN");
+          const openedTab = ctx.waitForEvent("page");
+          await click("Open tab to confirm");
+          const handoff = await openedTab;
+          await handoff.getByText("Confirm with a passkey").waitFor();
+          assert.match(
+            await handoff.locator("body").innerText(),
+            /member@example.invalid/,
+          );
+          assert.equal(handoff.url(), finderUrl);
+          assert.equal(
+            await worker.evaluate(
+              async () =>
+                (await chrome.storage.session.get("confirmation")).confirmation,
+            ),
+            undefined,
+          );
+          await handoff
+            .getByRole("button", { name: "Back", exact: true })
+            .click();
+          await handoff.getByText("No matches in visible items").waitFor();
+          assert.equal(
+            await handoff.getByRole("searchbox").inputValue(),
+            "PLAIN",
+          );
+          await handoff
+            .getByRole("button", { name: "Values", exact: true, pressed: true })
+            .waitFor();
+          await handoff.reload();
+          await handoff.getByText("Passkey needed").waitFor();
+          await handoff.close();
+          // A mixed list can change order at confirmation. The selected key
+          // must survive the move to a tab, and a different account must not
+          // inherit a prior search or confirmation.
+          state.cards = [toolsCard];
+          await full.goto(finderUrl.split("?")[0]);
+          await wait("Open tab to confirm");
+          await click("Secrets");
+          const popupSearch = full.getByRole("searchbox");
+          await popupSearch.fill("Build");
+          await popupSearch.press("ArrowDown");
+          const chosen = await full.locator(".chosen strong").innerText();
+          assert.notEqual(
+            chosen,
+            await full.locator(".secret-row strong").first().innerText(),
+          );
+          const mixedTab = ctx.waitForEvent("page");
+          await click("Open tab to confirm");
+          const continued = await mixedTab;
+          await continued
+            .getByRole("button", { name: "Back", exact: true })
+            .click();
+          await continued.locator(".chosen strong").waitFor();
+          assert.equal(
+            await continued.locator(".chosen strong").innerText(),
+            chosen,
+          );
+          assert.equal(
+            await continued.getByRole("searchbox").inputValue(),
+            "Build",
+          );
+          await continued.close();
+          state.cards = [protectedTools];
+          for (const until of [0, Date.now() + 30_000]) {
+            await worker.evaluate(
+              async (until) =>
+                chrome.storage.session.set({
+                  confirmation: {
+                    nonce: "previous",
+                    viewer: "different-account",
+                    position: { query: "old search", facet: "Secrets" },
+                    until,
+                  },
+                }),
+              until,
+            );
+            await full.goto(finderUrl + "&confirm=previous");
+            await wait("Passkey needed");
+            assert.equal(await full.getByRole("searchbox").inputValue(), "");
+            assert.equal(
+              await worker.evaluate(
+                async () =>
+                  (await chrome.storage.session.get("confirmation"))
+                    .confirmation,
+              ),
+              undefined,
+            );
+          }
+          await full.setViewportSize({ width: 1280, height: 800 });
+          await full.goto(finderUrl);
+          await wait("Passkey needed");
+          await click("Values");
+          const protectedSearch = full.getByRole("searchbox");
+          await protectedSearch.fill("PLAIN");
+          await click("Confirm with passkey");
+          await wait("DEMO-1234");
+          await click("Cancel sign-in");
+          await wait("No matches in visible items");
+          assert.equal(await protectedSearch.inputValue(), "PLAIN");
+          await full
+            .getByRole("button", { name: "Values", exact: true, pressed: true })
+            .waitFor();
+          await click("Confirm with passkey");
+          await wait("DEMO-1234");
+          await wait("Copy value");
+          await wait("vault.example.invalid · Passkey");
+          assert.equal(await protectedSearch.inputValue(), "PLAIN");
+          assert.equal(await full.locator(".secret-row").count(), 1);
+          await full
+            .getByRole("button", { name: "Values", exact: true, pressed: true })
+            .waitFor();
+          await shot("chrome-passkey-confirmed");
+          await full.reload();
+          await wait("DIRECT");
+          assert.equal(await full.locator(".secret-row").count(), 5);
+          assert(
+            calls
+              .slice(prior)
+              .every((c) => ["state.read", "deploy.context"].includes(c.op)),
+          );
+          state.cards = [hidden];
+          await full.goto(finderUrl);
+          await wait("Item names are hidden");
+          await click("Open access");
+          await wait("Design");
+          assert.equal(await full.locator(".secret-row").count(), 1);
+          state.cards = [];
+          await full.goto(finderUrl);
+          await wait("No items yet");
+          assert.equal(await full.locator(".confirm-access").count(), 0);
+          // Starting with a closed vault and no other named keys cannot
+          // select that vault after an explicit Load names.
+          state.cards = [
+            store,
+            {
+              ...toolsCard,
+              id: "narrow",
+              name: "Narrow",
+              grants: [makeGrant(["values.read.*", "secrets.read.*"])],
+            },
+          ];
+          await full.goto(finderUrl);
+          await wait("Open vault");
+          await click("Access");
+          await click("Load names");
+          await wait("LIMITED");
+          assert.equal(
+            await full.locator(".chosen strong").innerText(),
+            "LIMITED",
+          );
+          state.cards = allCards;
           await full.goto(finderUrl);
           await wait("Open vault");
           await full.getByRole("searchbox").fill("PLAIN");
-          await click("Use passkey");
           await wait("Copy value");
+          await wait("vault.example.invalid · Passkey");
           assert(!calls.slice(prior).some((c) => c.op === "values.read"));
           await full.getByRole("searchbox").press("Escape");
           await click("Open vault");
@@ -1535,9 +1944,14 @@ exec '${executable}' "$@"
           await full.goto(
             "chrome-extension://" + extensionId + "/index.html?full&confirm",
           );
-          await wait("Confirm with a passkey");
+          await wait("Use passkey");
+          assert.equal(
+            await full
+              .getByText("Confirm with a passkey", { exact: true })
+              .count(),
+            0,
+          );
           assert(!full.url().includes("confirm"));
-          await click("Back");
           await wait("APPROVAL");
           const ordinary = calls.length;
           await full.reload();
@@ -1579,14 +1993,12 @@ exec '${executable}' "$@"
           assert.equal(await full.getByText("Sign in with Kitshn").count(), 0);
           await shot("managed-gate");
           await click("Use passkey");
-          await click("Confirm with passkey");
           await wait("DEMO-1234");
           await wait("member@example.invalid");
           await shot("chrome-passkey");
           await click("Cancel sign-in");
           await wait("APPROVAL");
           await click("Use passkey");
-          await click("Confirm with passkey");
           await wait("DEMO-1234");
           await wait("Open vault");
           assert(
@@ -1698,6 +2110,10 @@ exec '${executable}' "$@"
           await click("Load names");
           await wait("LIMITED");
           assert.equal(await filter.inputValue(), "Narrow");
+          assert.equal(
+            await full.locator(".chosen strong").innerText(),
+            "LIMITED",
+          );
           assert.equal(await full.locator(".secret-row").count(), 2);
           assert.equal(
             await full.getByText("demo-plain-must-not-appear").count(),
@@ -1795,7 +2211,7 @@ exec '${executable}' "$@"
             0,
           );
           await full.bringToFront();
-          await click("Use passkey");
+          await click("Open vault");
           await wait("Doc site");
           const refreshEarlier = () =>
             earlier.getByRole("button", { name: "Refresh items" }).click();
@@ -1998,9 +2414,14 @@ exec '${executable}' "$@"
           assert.deepEqual(
             calls
               .slice(opening)
-              .map((c) => c.op)
+              .map((c) => c.path)
               .sort(),
-            ["deploy.context", "state.read"],
+            [
+              "/op/deploy.context",
+              "/op/passkey/deploy.context",
+              "/op/passkey/state.read",
+              "/op/state.read",
+            ],
           );
           const metadata = await worker.evaluate(
             async () =>
@@ -2080,15 +2501,36 @@ exec '${executable}' "$@"
               Buffer.from(await data, "base64"),
             );
           }
-          await full.waitForFunction(() => {
-            const p = chrome.extension.getViews({ type: "popup" })[0];
-            const footer = p?.document.querySelector(".finder footer");
-            return (
-              footer &&
-              footer.getBoundingClientRect().bottom <= p.innerHeight &&
-              p.document.querySelector(".finder-results").clientHeight >= 165
-            );
-          });
+          await full
+            .waitForFunction(() => {
+              const p = chrome.extension.getViews({ type: "popup" })[0];
+              const footer = p?.document.querySelector(".finder footer");
+              return (
+                footer &&
+                footer.getBoundingClientRect().bottom <= p.innerHeight &&
+                p.document.querySelector(".finder-results").clientHeight >= 165
+              );
+            })
+            .catch(async (error) => {
+              await popupShot("items-popup-layout");
+              const geometry = await full.evaluate(() => {
+                const p = chrome.extension.getViews({ type: "popup" })[0];
+                if (!p) return "Popup closed";
+                return [
+                  p.innerWidth,
+                  p.innerHeight,
+                  p.document
+                    .querySelector(".finder footer")
+                    ?.getBoundingClientRect().bottom,
+                  p.document.querySelector(".finder-results")?.clientHeight,
+                ];
+              });
+              throw new Error(
+                "Popup width, height, footer bottom and results height: " +
+                  geometry,
+                { cause: error },
+              );
+            });
           await popupShot("items-popup");
           await full.evaluate(() => {
             const p = chrome.extension.getViews({ type: "popup" })[0];
@@ -2286,7 +2728,7 @@ exec '${executable}' "$@"
           await shot("managed-partial");
           stopPrivate = false;
           await click("Unlock Kitpass");
-          await click("Use passkey");
+          await click("Open vault");
           await wait("Test login");
           await full.locator("input[type=search]").fill("Test login");
           await click("Edit");
@@ -2340,7 +2782,7 @@ exec '${executable}' "$@"
             )),
           );
           await click("Unlock Kitpass");
-          await click("Use passkey");
+          await click("Open vault");
           await wait("Doc site");
           deny = true;
           await click("Edit");
@@ -2357,7 +2799,7 @@ exec '${executable}' "$@"
           state.viewer.memberId = "friend";
           store.grants.push({ ...wire, leafId: "friend", wireId: wire.id });
           await click("Unlock Kitpass");
-          await click("Use passkey");
+          await click("Open vault");
           await wait("Check Kitshn access");
           await click("Check Kitshn access");
           await wait("One approval");

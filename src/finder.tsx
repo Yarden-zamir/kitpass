@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import type { Catalog, Entry, Kind } from "./catalog";
 import type { Home } from "./home";
-import type { Target } from "./browser";
+import { popup, type Target } from "./browser";
 import type { LoginIndex } from "./session";
 import { Button } from "./appearance";
 import type { LoginSummary } from "./model";
@@ -34,6 +34,7 @@ export type EditItem = {
 };
 type Source = Catalog["requests"][number];
 type Facet = "All" | "Logins" | "Secrets" | "Values" | "Access";
+export type FinderPosition = { facet: Facet; query: string; cursor?: string };
 type Row = {
   id: string;
   title: string;
@@ -46,7 +47,7 @@ type Row = {
   login?: LoginSummary;
   canFill?: boolean;
 };
-const itemId = (card: string, kind: Kind, key: string) =>
+export const itemId = (card: string, kind: Kind, key: string) =>
   [kind, card, key].join(":");
 function ItemEditor({
   destinations,
@@ -239,15 +240,28 @@ function ItemEditor({
   );
 }
 
+// Keep navigation while the browser confirms access. Never keep an item
+// action or an editor draft to replay when the Member returns.
+export function useFinder() {
+  const [facet, setFacet] = useState<Facet>("All");
+  const [cursor, setCursor] = useState<string>();
+  const [query, search] = useState("");
+  function restore(position?: FinderPosition) {
+    setFacet(position?.facet ?? "All");
+    setCursor(position?.cursor);
+    search(position?.query ?? "");
+  }
+  return { facet, setFacet, cursor, setCursor, query, search, restore };
+}
+
 type Props = {
   home?: Home;
   managed?: LoginIndex;
   page?: Target;
   busy: boolean;
-  query: string;
-  search: (s: string) => void;
+  navigation: ReturnType<typeof useFinder>;
   input: React.RefObject<HTMLInputElement | null>;
-  refresh: (strong?: boolean, card?: Source) => void;
+  refresh: (strong?: boolean, card?: Source, position?: FinderPosition) => void;
   use: (row: Entry | Source, fill: boolean) => void;
   open: (createLogin?: boolean) => void;
   useLogin: (item: LoginSummary, fill: boolean) => void;
@@ -268,8 +282,7 @@ export function Finder({
   managed,
   page,
   busy,
-  query,
-  search,
+  navigation,
   input,
   refresh,
   use,
@@ -283,10 +296,9 @@ export function Finder({
   linked,
   legacy,
 }: Props) {
-  const [facet, setFacet] = useState<Facet>("All");
+  const { facet, setFacet, cursor, setCursor, query, search } = navigation;
   const [editor, setEditor] = useState<{ entry?: Entry }>();
   const [form, setForm] = useState<FormTarget>();
-  const [cursor, setCursor] = useState<string>();
   const [limit, show] = useState(40);
   const selected = useRef<HTMLDivElement>(null);
   const catalog = home?.catalog,
@@ -297,6 +309,10 @@ export function Finder({
   const entries = catalog?.entries ?? [];
   const destinations = catalog?.destinations ?? [];
   const results: Row[] = [];
+  function confirmAccess(id?: string) {
+    setCursor(id);
+    refresh(true, undefined, { query, facet, cursor: id });
+  }
   function add(row: Row) {
     const name = row.title.toLowerCase();
     const haystack = [name, row.sub, row.kind, row.label]
@@ -328,8 +344,10 @@ export function Finder({
         sub: vault.room,
         kind: "Vault",
         rank: 0,
-        label: vault.protected ? "Use passkey" : "Open vault",
-        action: open,
+        label: vault.protected ? "Passkey" : "Open vault",
+        action: vault.protected
+          ? () => confirmAccess("vault:" + vault.choice)
+          : open,
       });
   }
   if (facet === "Access" || (facet === "All" && q)) {
@@ -340,18 +358,10 @@ export function Finder({
         sub: card.room,
         kind: "Card",
         rank: 0,
-        label:
-          card.access === "Passkey"
-            ? "Use passkey"
-            : card.access === "Load names"
-              ? "Load names"
-              : "Copy request",
+        label: card.access === "Load names" ? "Load names" : "Copy request",
         action: () => {
           if (card.access === "View only") return use(card, false);
-          setFacet("All");
-          reset(card.card);
-          if (card.access === "Passkey") refresh(true);
-          else refresh(account?.strong, card);
+          refresh(account?.strong, card);
         },
       });
   }
@@ -362,8 +372,8 @@ export function Finder({
       "View only": "Copy request",
       Ask: "Request & copy",
       Copy: plain ? "Copy value" : "Copy secret",
-      Passkey: "Use passkey",
-      "Passkey + Ask": "Passkey & ask",
+      Passkey: "Passkey",
+      "Passkey + Ask": "Passkey, then ask",
     }[item.access];
     add({
       id: itemId(item.cardId, item.kind, item.key),
@@ -374,7 +384,9 @@ export function Finder({
       label,
       rank: item.access === "Copy" ? 2 : 3,
       action: () =>
-        plain && item.access === "Passkey" ? refresh(true) : use(item, false),
+        item.access.startsWith("Passkey")
+          ? confirmAccess(itemId(item.cardId, item.kind, item.key))
+          : use(item, false),
       canFill: !!page && plain && item.access === "Copy",
     });
   }
@@ -436,8 +448,11 @@ export function Finder({
   }, [busy, facet, catalog, managed, vault, legacy]);
   const close = () => setEditor(undefined);
   const cancel = () => setForm(undefined);
-  const canAddLogin = (managed ?? vault)?.owner;
+  const canAddLogin = managed?.owner ?? (vault?.owner && !vault.protected);
   const newLogin = canAddLogin && (facet === "Logins" || !destinations.length);
+  const confirm = home?.unlock && facet !== "Access";
+  const hidden = !q && facet === "All" && !!catalog?.requests.length;
+  const empty = !results.length && !busy;
   return (
     <main className="finder">
       <div className="finder-content">
@@ -481,7 +496,14 @@ export function Finder({
             <div className="row finder-detail">
               <small>
                 {account
-                  ? [account.name, account.kind, account.zone].join(" · ")
+                  ? [
+                      account.name,
+                      account.kind,
+                      account.zone,
+                      account.strong && "Passkey",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
                   : "Checking Kitshn…"}
               </small>
               {managed && (
@@ -605,25 +627,80 @@ export function Finder({
                   : "These cards need more access to list key names."}
               </p>
             )}
-            {!results.length && !busy && (
+            {confirm && (results.length > 0 || !busy) && (
+              <div
+                className={
+                  empty ? "empty-state confirm-access" : "confirm-access"
+                }
+              >
+                {empty ? (
+                  <>
+                    <h2>
+                      {q ? "No matches in visible items" : "Passkey needed"}
+                    </h2>
+                    <p>Confirm with Kitshn to see protected items.</p>
+                    <small>
+                      Use {account?.email || "the same account"} in both browser
+                      prompts.
+                    </small>
+                  </>
+                ) : (
+                  <span>Some items need a passkey.</span>
+                )}
+                <Button
+                  disabled={busy}
+                  className={empty ? "primary" : ""}
+                  tip="Check your Kitshn session and confirm in the browser if needed."
+                  onClick={() => confirmAccess(results[index]?.id ?? cursor)}
+                >
+                  {popup
+                    ? "Open tab to confirm"
+                    : empty
+                      ? "Confirm with passkey"
+                      : "Use passkey"}
+                </Button>
+              </div>
+            )}
+            {empty && !confirm && hidden && (
+              <div className="empty-state">
+                <h2>Item names are hidden</h2>
+                <p>Check which cards let you load names or request access.</p>
+                <Button
+                  className="primary"
+                  tip="Show cards with hidden names."
+                  onClick={() => {
+                    setFacet("Access");
+                    reset("");
+                    input.current?.focus();
+                  }}
+                >
+                  Open access
+                </Button>
+              </div>
+            )}
+            {empty && !confirm && !hidden && !home?.notice && (
               <div className="empty-state">
                 <h2>
                   {q
                     ? "No matches"
                     : facet === "Values"
                       ? "No plain values yet"
-                      : "No items here"}
+                      : facet === "Secrets"
+                        ? "No secrets yet"
+                        : "No items yet"}
                 </h2>
                 <p>
                   {q
                     ? "Try a website, account, key or card."
-                    : !vault && !managed
-                      ? linked
-                        ? "Check your linked vault in Kitpass desktop."
-                        : "Choose a vault in Kitpass desktop to add logins."
-                      : facet === "Values"
-                        ? "Save a field like email or city as a plain value."
-                        : "Open your vault to save a login."}
+                    : facet !== "Logins" && destinations.length
+                      ? "Choose New item to save a secret or a plain value."
+                      : !vault && !managed
+                        ? linked
+                          ? "Check your linked vault in Kitpass desktop."
+                          : "Check your access in Kitshn. You can add a login vault in Kitpass desktop."
+                        : facet === "Values"
+                          ? "Save a field like email or city as a plain value."
+                          : "Open your vault to save a login."}
                 </p>
               </div>
             )}
@@ -742,21 +819,23 @@ export function Finder({
               )}
             </div>
             {feedback}
-            <footer>
-              <span role="status">
-                {busy
-                  ? "Checking…"
-                  : results.length +
-                    (results.length === 1 ? " result" : " results")}
-              </span>
-              <span>
-                {results[index]?.canFill
-                  ? "↵ Copy   ⇧↵ Fill field"
-                  : results[index]
-                    ? "↑ ↓ Choose   ↵ " + results[index].label
-                    : results.length > 0 && "↑ ↓ Choose an item"}
-              </span>
-            </footer>
+            {!empty && (
+              <footer>
+                <span role="status">
+                  {busy
+                    ? "Checking…"
+                    : results.length +
+                      (results.length === 1 ? " result" : " results")}
+                </span>
+                <span>
+                  {results[index]?.canFill
+                    ? "↵ Copy   ⇧↵ Fill field"
+                    : results[index]
+                      ? "↑ ↓ Choose   ↵ " + results[index].label
+                      : results.length > 0 && "↑ ↓ Choose an item"}
+                </span>
+              </footer>
+            )}
           </>
         )}
       </div>

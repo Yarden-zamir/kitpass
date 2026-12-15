@@ -103,6 +103,7 @@ function checkSettings() {
 }
 // The joined CLI owns Kitshn credentials. Never echo its output or put input in argv.
 export class ApprovalPending extends Problem {}
+export class KitshnUnavailable extends Problem {}
 export class LoginRequired extends Problem {
   constructor(readonly method: "login" | "passkey") {
     super(
@@ -219,10 +220,14 @@ function decode(
     )
       throw new LoginRequired(strong ? "passkey" : "login");
     if (proc.error)
-      throw new Problem(
+      throw new KitshnUnavailable(
         "Kitshn did not respond. Check your connection and retry.",
       );
-    throw new Problem(
+    // Kitshn refuses a narrow list when there are no matching keys.
+    // Keep that case separate from transport failures.
+    if (name === "secrets.list" && reason.includes("(refused)"))
+      throw new Problem("Kitshn declined to list this card.");
+    throw new KitshnUnavailable(
       strong
         ? "Check your Kitshn passkey session and card access."
         : "Check your Kitshn connection and card access.",

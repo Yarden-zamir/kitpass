@@ -104,14 +104,7 @@ export async function desktop() {
       : input.action;
   if (action === "home")
     return {
-      ...(await homeCommand(
-        input.strong,
-        undefined,
-        input.viewer,
-        input.resume,
-        input.scope,
-        input.loadCard,
-      )),
+      ...(await homeCommand(input)),
       route: managed ? route : "",
       sharing: !!managed,
     };

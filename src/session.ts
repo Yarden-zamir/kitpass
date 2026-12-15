@@ -1,4 +1,5 @@
 import type { ManagedView } from "./browser";
+import type { FinderPosition } from "./finder";
 
 // Chrome extension pages and the service worker share this origin and Web Lock.
 export const timeout = 300_000;
@@ -38,7 +39,8 @@ const read = () =>
     session?: Session;
     epoch?: string;
     locked?: boolean;
-  }>(["session", "epoch", "locked"]);
+    confirmation?: Confirmation | null;
+  }>(["session", "epoch", "locked", "confirmation"]);
 const channel = new BroadcastChannel("kitpass-lock");
 let closed = false;
 let closing = false;
@@ -67,6 +69,7 @@ export function active() {
 async function clearSession(idle?: Session) {
   if (typeof document !== "undefined") closing = true;
   await chrome.storage.session.set({
+    confirmation: null,
     session:
       idle && (idle.view || idle.catalogProof) ? { ...idle, until: 0 } : null,
     locked: !idle,
@@ -104,11 +107,62 @@ export async function beforeSignIn() {
   await serial(async () => {
     active();
     epoch = crypto.randomUUID();
-    await chrome.storage.session.set({ session: null, locked: true, epoch });
+    await chrome.storage.session.set({
+      session: null,
+      locked: true,
+      epoch,
+      confirmation: null,
+    });
     await chrome.alarms.clear("lock");
     channel.postMessage("lock");
   });
   active();
+}
+// A popup closes when its tab opens. Only an opaque one-use nonce belongs
+// in the URL. Discard the search on lock, expiry, or a different viewer.
+type Confirmation = {
+  nonce: string;
+  viewer: string;
+  position: FinderPosition;
+  until: number;
+};
+export async function confirmInTab(viewer: string, position: FinderPosition) {
+  const nonce = crypto.randomUUID();
+  await serial(async () => {
+    const state = await read();
+    active();
+    if (
+      state.locked ||
+      state.epoch !== epoch ||
+      state.session?.principal !== "native"
+    )
+      throw Error();
+    const confirmation: Confirmation = {
+      nonce,
+      viewer,
+      position,
+      until: Date.now() + 30_000,
+    };
+    await chrome.storage.session.set({ confirmation });
+  });
+  try {
+    await chrome.tabs.create({
+      url: chrome.runtime.getURL("index.html?full&confirm=" + nonce),
+    });
+  } catch (error) {
+    await takeConfirmation(nonce);
+    throw error;
+  }
+}
+export async function takeConfirmation(nonce: string) {
+  return serial(async () => {
+    const { confirmation, locked, epoch: current } = await read();
+    if (!confirmation || confirmation.nonce !== nonce) return;
+    await chrome.storage.session.remove("confirmation");
+    active();
+    if (!locked && current === epoch && confirmation.until > Date.now())
+      return confirmation;
+  });
 }
 export async function resume(principal: string) {
   if (location.protocol !== "chrome-extension:") return;
@@ -116,6 +170,9 @@ export async function resume(principal: string) {
     const state = await read();
     active();
     epoch = state.epoch;
+    const { confirmation } = state;
+    if (confirmation && confirmation.until <= Date.now())
+      await chrome.storage.session.remove("confirmation");
     if (
       state.session &&
       state.session.principal === principal &&

@@ -8,6 +8,7 @@ import {
   vaultProof,
   managed,
   LoginRequired,
+  KitshnUnavailable,
 } from "./native";
 import {
   identity,
@@ -15,6 +16,7 @@ import {
   roomPath,
   live,
   privateStore,
+  visibleVaults,
   type MapState,
 } from "./sharing";
 
@@ -33,7 +35,8 @@ export type Catalog = {
   entries: Entry[];
   notice?: string;
   // These are real, named cards. Never invent an item for a hidden key.
-  requests: (Source & { access: "Passkey" | "View only" | "Load names" })[];
+  requests: (Source & { access: "View only" | "Load names" })[];
+  unlock: boolean;
   destinations: (Source & {
     audience: string[];
     revision: string;
@@ -99,6 +102,15 @@ function permissions(map: MapState, card: Card, strong: boolean) {
     );
   }
   const list = covers("secrets.list");
+  const plain = grants.some(
+    (g) =>
+      runs(g) &&
+      (!g.ops ||
+        g.ops.some(
+          (op) =>
+            op === "*" || op === "values.*" || op.startsWith("values.read."),
+        )),
+  );
   function entry(kind: Kind, key: string): Entry | undefined {
     if (!validKey(key)) return;
     const operation = namespace(kind) + ".read." + key;
@@ -135,44 +147,248 @@ function permissions(map: MapState, card: Card, strong: boolean) {
     };
   }
   return {
+    strong,
     grants,
     covers,
+    canAnswer,
     runs,
     list,
     entry,
+    plain,
+    safeNames:
+      !plain && (list.some(runs) || covers("secrets.read.*").some(runs)),
     seesIndex: covers("deploy.context", mine).some(runs),
   };
 }
 
-export async function discover(strong: boolean, withIndex: boolean) {
-  const [map, index] = await Promise.all([
-    lookup("state.read", strong),
+async function discover(
+  strong: boolean,
+  withIndex: boolean,
+  upgradeFrom?: string,
+) {
+  const list = () =>
     withIndex
       ? lookup("deploy.context", strong).catch((error: unknown) => ({ error }))
-      : undefined,
+      : undefined;
+  // An absent passkey fails locally. Avoid starting a second helper until
+  // the optional upgrade confirms the same person.
+  const [map, initial] = await Promise.all([
+    lookup("state.read", strong),
+    upgradeFrom ? undefined : list(),
   ]);
   assertAccess(map);
+  check(
+    !upgradeFrom || identity(map) === upgradeFrom,
+    "Kitshn account changed. Refresh and review access.",
+  );
+  const index = upgradeFrom ? await list() : initial;
   if (index && "error" in index && index.error instanceof LoginRequired)
     throw index.error;
-  return { map, stores: index && "stores" in index ? index.stores : undefined };
+  return {
+    map,
+    stores: index && "stores" in index ? index.stores : undefined,
+    strong,
+  };
+}
+
+export type Link = { secrets: boolean; values: boolean };
+
+// Reserved login keys are handled by visibleVaults, including the difference
+// between full control (owner) and a wildcard (recipient).
+function catalogOp(op: string, values: boolean) {
+  if (op === "*" || op === "secrets.list" || op === "secrets.*") return true;
+  if (op === "values.*") return values;
+  for (const kind of ["secret", "value"] as const) {
+    const prefix = namespace(kind) + ".read.";
+    if (op.startsWith(prefix) && (kind === "secret" || values)) {
+      const key = op.slice(prefix.length);
+      return key === "*" || validKey(key);
+    }
+  }
+  return false;
+}
+
+// A single Room Wire can cover hundreds of cards. Check the current person's
+// passkey once, and only for operations this client is allowed to show.
+function canUnlock(map: MapState, link?: Link, vaultsOnly = false) {
+  if (
+    !map.members.some(
+      (m) => m.id === map.viewer.memberId && m.verifier === "person",
+    )
+  )
+    return false;
+  const upgradesVault = visibleVaults(map, true).some(
+    (v) =>
+      (!link || v.id === managed) &&
+      (v.requiresProof || (v.id === managed && vaultProof)),
+  );
+  if (upgradesVault || vaultsOnly || (link && !link.secrets))
+    return upgradesVault;
+  const showValues = !link || link.values;
+  return map.cards.some((card) => {
+    const { grants, covers, runs, canAnswer, seesIndex } = permissions(
+      map,
+      card,
+      false,
+    );
+    if (!grants.length) return false;
+    // The name index is a view-level operation. It can be gated even when
+    // reading the individual keys needs no proof.
+    const opensIndex = !seesIndex && permissions(map, card, true).seesIndex;
+    const locked = protectedCard(card.id);
+    return grants.some((g) => {
+      if (!g.needsPasskey && !locked && !opensIndex) return false;
+      if (g.asks && !canAnswer(g.asks)) return false;
+      return (g.ops ?? ["*"]).some((op) => {
+        if (!catalogOp(op, showValues) || (g.asks && op === "secrets.list"))
+          return false;
+        // An Ask-only wildcard cannot list names. A specific protected read
+        // can be requested once its name is known.
+        if (
+          g.asks &&
+          (op === "*" || op.endsWith(".*")) &&
+          !covers("secrets.list").some((grant) => !grant.asks) &&
+          !Object.keys(card.capabilities.values_meta?.config.keys ?? {}).length
+        )
+          return false;
+        return opensIndex || locked || !covers(op).some(runs);
+      });
+    });
+  });
+}
+
+// Discovery is the only operation allowed to switch routes automatically.
+// A saved proof hint is optional. A required proof, selected card, read or
+// mutation must never be retried with weaker access.
+export async function browse(
+  requested: boolean,
+  {
+    link,
+    expected,
+    resume,
+    loadCard,
+    vaultsOnly,
+    strict,
+  }: {
+    link?: Link;
+    expected?: string;
+    resume?: boolean;
+    loadCard?: string;
+    vaultsOnly?: boolean;
+    strict?: boolean;
+  } = {},
+) {
+  const withIndex = !vaultsOnly && (!link || link.secrets);
+  async function load(strong: boolean, upgradeFrom?: string) {
+    const result = await discover(strong, withIndex, upgradeFrom);
+    check(
+      !expected || expected === identity(result.map),
+      "Kitshn account changed. Refresh and review access.",
+    );
+    return {
+      ...result,
+      unlock: !strong && canUnlock(result.map, link, vaultsOnly),
+    };
+  }
+  type Discovery = Awaited<ReturnType<typeof load>>;
+  async function finish(result: Discovery, baseline?: MapState, warning = "") {
+    const { map, strong, stores, unlock } = result;
+    check(
+      !loadCard || expected === identity(map),
+      "Refresh before you load names.",
+    );
+    let ordinaryCheck: Promise<MapState> | undefined;
+    function ordinaryMap() {
+      if (baseline) return Promise.resolve(baseline);
+      // A refresh can start on the passkey route. Verify the same caller
+      // before using an ordinary, names-only list for a mixed-access card.
+      return (ordinaryCheck ??= discover(false, false, identity(map)).then(
+        (r) => r.map,
+      ));
+    }
+    const catalog =
+      stores &&
+      (await catalogFor(
+        map,
+        strong,
+        stores,
+        unlock,
+        link && { values: link.values, vault: managed },
+        loadCard,
+        strong && !strict && !enforced ? ordinaryMap : undefined,
+      ));
+    const notice =
+      withIndex && !catalog
+        ? "Could not list Kitshn items. Refresh to try again."
+        : warning || catalog?.notice || "";
+    if ((loadCard || (withIndex && (strict || enforced))) && !catalog)
+      throw new Problem(notice);
+    if (warning && catalog) catalog.notice = warning;
+    return { map, strong, unlock, catalog, notice };
+  }
+  const first = enforced || requested === true;
+  if (enforced || loadCard || (first && !resume))
+    return finish(await load(first));
+  // Only a view with a known identity can resume on the stronger route.
+  const ordinary = first && expected ? undefined : await load(false);
+  if (ordinary && !ordinary.unlock) return finish(ordinary);
+  let upgraded: Discovery | undefined;
+  try {
+    upgraded = await load(true, ordinary && identity(ordinary.map));
+    if (withIndex && !upgraded.stores)
+      throw new KitshnUnavailable("Protected item index unavailable.");
+    return await finish(upgraded, ordinary?.map);
+  } catch (error) {
+    const expired =
+      error instanceof LoginRequired && error.method === "passkey";
+    if (!expired && !(error instanceof KitshnUnavailable)) throw error;
+    // Proof can expire during a metadata-only secrets.list. Discard that
+    // entire index and recheck identity and Pause before returning to normal.
+    const fallback = upgraded
+      ? await load(false, identity(upgraded.map))
+      : (ordinary ?? (await load(false)));
+    return finish(
+      fallback,
+      undefined,
+      expired
+        ? ""
+        : "Could not check protected items. Showing ordinary access. Refresh to try again.",
+    );
+  }
 }
 
 export async function catalog(
   proof = false,
   load?: { cardId: string; scope: string },
 ) {
-  const strong = enforced || proof === true;
-  const { map, stores } = await discover(strong, true);
-  check(stores, "Could not list Kitshn items. Refresh to try again.");
-  check(
-    !load || load.scope === identity(map),
-    "Kitshn account changed. Refresh items.",
-  );
-  const list = await catalogFor(map, strong, stores, undefined, load?.cardId);
+  const {
+    map,
+    catalog: list,
+    strong,
+  } = await browse(proof, {
+    expected: load?.scope,
+    loadCard: load?.cardId,
+    strict: proof,
+  });
+  check(list, "Could not list Kitshn items. Refresh to try again.");
   // A CLI user can select a typed key from an earlier "access" listing.
   // Resolve its Wire from this map without listing other plain values again.
   return {
     ...list,
+    requireProof: enforced || proof,
+    unlocksDestination(name?: string) {
+      return (
+        list.unlock &&
+        map.cards.some((card) => {
+          const target = destination(map, card, true);
+          return (
+            target?.protected &&
+            (name === undefined ||
+              [target.card, target.room + " / " + target.card].includes(name))
+          );
+        })
+      );
+    },
     named(cardId: string, kind: Kind, key: string) {
       const card = map.cards.find((card) => card.id === cardId);
       return card && permissions(map, card, strong).entry(kind, key);
@@ -215,12 +431,14 @@ function destination(map: MapState, card: Card, strong: boolean) {
   };
 }
 
-export async function catalogFor(
+async function catalogFor(
   map: MapState,
   strong: boolean,
   stores: Stores,
+  unlock: boolean,
   chrome?: { values: boolean; vault?: string },
   loadCard?: string,
+  ordinaryMap?: () => Promise<MapState>,
 ): Promise<Catalog> {
   const entries: Entry[] = [],
     requests: Catalog["requests"] = [],
@@ -236,11 +454,8 @@ export async function catalogFor(
   async function collect(card: Card) {
     const cardId = card.id;
     const meta = card.capabilities.values_meta?.config;
-    const { grants, covers, runs, list, entry, seesIndex } = permissions(
-      map,
-      card,
-      strong,
-    );
+    const access = permissions(map, card, strong);
+    const { grants, covers, runs, list, entry, seesIndex, plain } = access;
     const wildcard = covers("secrets.read.*");
     const values = covers("values.read.*");
     const indexed = Object.hasOwn(stores, cardId);
@@ -275,37 +490,58 @@ export async function catalogFor(
             } else names.set(key, kind);
           }
         }
-      const plain = grants.some(
-        (g) =>
-          runs(g) &&
-          (g.ops === null ||
-            g.ops.some(
-              (o) =>
-                o === "*" || o === "values.*" || o.startsWith("values.read."),
-            )),
-      );
       const canList =
         all || wildcard.some(runs) || values.some(runs) || ambiguous.size > 0;
       // A list can include every readable plain value. Only request that form
       // after the person chooses this card. Never return the contents to the UI.
       more = canList && plain && showValues;
-      if (canList && (!plain || loadCard === cardId)) {
+      let listing =
+        canList && (!plain || loadCard === cardId) ? access : undefined;
+      // Stronger permissions can turn a names-only operation into a plain
+      // content read. Keep ordinary secrets discoverable without that read.
+      if (
+        !listing &&
+        canList &&
+        ordinaryMap &&
+        !protectedCard(cardId) &&
+        permissions(map, card, false).safeNames
+      ) {
+        const current = await ordinaryMap();
+        const same = current.cards.find((c) => c.id === cardId);
+        if (same) {
+          const ordinary = permissions(current, same, false);
+          if (ordinary.safeNames) listing = ordinary;
+        }
+      }
+      if (listing) {
         try {
-          const { keys } = await lookup("secrets.list", strong, { cardId });
+          const complete = listing.list.some(listing.runs);
+          const { keys } = await lookup("secrets.list", listing.strong, {
+            cardId,
+          });
           for (const [key, kind] of names) {
-            if (all || covers(namespace(kind) + ".read." + key).some(runs))
+            if (
+              complete ||
+              listing
+                .covers(namespace(kind) + ".read." + key)
+                .some(listing.runs)
+            )
               names.delete(key);
           }
           for (const { key, secret } of keys)
             names.set(key, secret ? "secret" : "value");
-          more = false;
+          if (complete || listing.strong === strong) more = false;
         } catch (error) {
           if (error instanceof LoginRequired) throw error;
+          if (error instanceof KitshnUnavailable && listing.strong && !loadCard)
+            throw error;
           if (loadCard === cardId)
             notice =
               "Could not list " +
               cardName(card) +
               ". Check the card in Kitshn and try again.";
+          else if (error instanceof KitshnUnavailable)
+            notice ??= "Could not list all Kitshn items. Refresh to try again.";
           // Kitshn refuses a wildcard-only list when no keys match it.
           // Other cards and explicit approval Wires are still useful.
         }
@@ -322,8 +558,6 @@ export async function catalogFor(
     }
     if (card.name?.trim() && card.name !== card.id) {
       if (more) requests.push({ ...source(map, card), access: "Load names" });
-      if (needsProof)
-        requests.push({ ...source(map, card), access: "Passkey" });
       if (
         !more &&
         !needsProof &&
@@ -349,6 +583,7 @@ export async function catalogFor(
   return {
     entries,
     requests,
+    unlock,
     destinations,
     member,
     notice,
@@ -421,7 +656,7 @@ export function useItem(
       },
       true,
     );
-  return read(list.member, row, request, list.strong);
+  return read(list.member, row, request, list.requireProof || row.protected);
 }
 
 function read(member: string, row: Entry, request: boolean, strong: boolean) {
@@ -608,10 +843,12 @@ export async function catalogCommand(
 ) {
   try {
     if (input.action === "catalog") {
-      const strong = enforced || input.strong === true;
-      const { map, stores } = await discover(strong, true);
-      check(stores, "Could not list Kitshn items. Refresh to try again.");
-      return { catalog: await catalogFor(map, strong, stores, chrome) };
+      const { catalog } = await browse(input.strong === true, {
+        link: chrome && { secrets: true, values: chrome.values },
+        expected: input.scope,
+      });
+      check(catalog, "Could not list Kitshn items. Refresh to try again.");
+      return { catalog };
     }
     if (["add-item", "update-item", "delete-item"].includes(input.action)) {
       check(

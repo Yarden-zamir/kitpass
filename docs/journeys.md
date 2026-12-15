@@ -16,8 +16,15 @@ For each task, answer these questions before release.
 | --- | --- | --- | --- | --- |
 | Missing Kitshn or server | Show setup guidance | Report missing dependency | Keep closed | Check again |
 | Active session | Show named items and vaults together | No browser prompt | Read only selected content | Lock clears the list |
-| No session | Offer Kitshn sign-in | Start only after a click | Keep closed | Keep the saved connection |
+| No session | Offer ordinary or passkey sign-in on desktop and in a full Chrome tab | Start only after a click | Passkey sign-in shows protected names in one trip | Keep the saved connection |
 | Protected item | Check for a current Kitshn passkey session | Show confirmation only if needed | Require a fresh action after browser approval | Return to discovery |
+| All access inherited from a protected Room | Check the person's existing proof once, even when the name index is empty | Show one **Confirm with passkey** action if needed | List authorized names without opening a vault or reading a value | Keep the search and filter on cancellation |
+| Ordinary and protected access together | Show usable items and **Use passkey** | Check the same account before switching | Ordinary actions keep ordinary access | Drop expired optional proof and refresh the list |
+| Chrome confirmation tab | Check the ordinary caller before using a saved passkey hint | Restore the search, filter and selection only for the same Member | Never sign in from a URL alone | Back verifies the list again. Reload never repeats confirmation. |
+| A protected check fails | Keep ordinary items and show a retry notice for a connection failure | Stop on Pause or a changed Member | Never retry a selected operation through weaker access | Refresh checks permissions again |
+| A card changes while selected | Keep the selected item by identity | Preserve a missing selection until a new choice | **Load names** selects only a result from that card | Losing a request never selects another item |
+| Hidden card names or keys | Show **Item names are hidden** when cards have separate listing actions | Offer **Load names** or **Copy request** in Access | Read names only on explicit selection if Kitshn might include plain content | Leave other cards available |
+| Empty or unavailable index | Distinguish a successful empty result from a failed check | Keep failure and retry visible | Offer creation only when applicable | Refresh without starting a login |
 | Machine or integration | Show the current Member type | Refuse personal passkey claims | Apply the caller’s Wires | Keep the caller unchanged |
 | Locked | Wait for explicit unlock | Keep the Kitshn login | Hide metadata and drafts | Fresh launch checks the current caller |
 | Browser open | Wait for result | Suppress repeats in this view | Keep closed | Drop the pipe and discard late replies |

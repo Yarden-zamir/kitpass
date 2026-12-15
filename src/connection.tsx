@@ -7,53 +7,62 @@ import { active, beforeSignIn } from "./session";
 export function SignIn({
   member,
   strong,
+  startConfirmation,
+  openConfirmation,
   verify,
   complete,
 }: {
   member?: string;
   strong: boolean;
+  startConfirmation: boolean;
+  openConfirmation?: () => void;
   verify: (strong?: boolean) => void;
   complete: (result: { account?: Account; error?: string }) => void;
 }) {
   const [code, progress] = useState<string>();
-  const starting = useRef(false);
+  const starting = useRef<AbortController | undefined>(undefined);
   const attempt = useRef<chrome.runtime.Port | undefined>(undefined);
   function cancel() {
+    starting.current?.abort();
+    starting.current = undefined;
     attempt.current?.disconnect();
     attempt.current = undefined;
     progress(undefined);
   }
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    if (startConfirmation) void start(true);
+    return () => {
+      starting.current?.abort();
       attempt.current?.disconnect();
-    },
-    [],
-  );
+    };
+  }, []);
   async function start(passkey: boolean) {
     if (attempt.current || starting.current) return;
     if (popup) {
+      if (passkey && openConfirmation) return openConfirmation();
       void chrome.tabs.create({
-        url: chrome.runtime.getURL(
-          "index.html?full" + (strong ? "&confirm" : ""),
-        ),
+        url: chrome.runtime.getURL("index.html?full"),
       });
       return;
     }
-    starting.current = true;
+    const pending = new AbortController();
+    starting.current = pending;
+    progress("");
     try {
       await beforeSignIn();
     } catch {
+      if (pending.signal.aborted) return;
+      progress(undefined);
       complete({
         error: "Could not lock Kitpass. Close the vault and try again.",
       });
       return;
     } finally {
-      starting.current = false;
+      if (starting.current === pending) starting.current = undefined;
     }
-    if (attempt.current) return;
+    if (pending.signal.aborted || attempt.current) return;
     const port = chrome.runtime.connectNative("com.kitshn.kitpass");
     attempt.current = port;
-    progress("");
     port.onMessage.addListener((result) => {
       if (attempt.current !== port) return;
       active();
@@ -106,12 +115,13 @@ export function SignIn({
       {strong && (
         <p>Use {member || "the same account"} in both browser prompts.</p>
       )}
+      {!strong && !popup && <p>Use a passkey to include protected items.</p>}
       {popup ? (
         <Button
           tip="Keep Kitpass open during browser sign-in."
           onClick={() => start(strong)}
         >
-          Open tab to sign in
+          {strong ? "Open tab to confirm" : "Open tab to sign in"}
         </Button>
       ) : (
         <Button
@@ -120,6 +130,14 @@ export function SignIn({
           onClick={() => start(strong)}
         >
           {strong ? "Confirm with passkey" : "Sign in with Kitshn"}
+        </Button>
+      )}
+      {!strong && !popup && (
+        <Button
+          tip="Include protected items in this sign-in."
+          onClick={() => start(true)}
+        >
+          Sign in with a passkey
         </Button>
       )}
       <Button tip="Check Kitshn again." onClick={() => verify(false)}>

@@ -621,7 +621,11 @@ impl Kitpass {
     }
     fn request(&self, action: &'static str, cx: &App) -> Option<Value> {
         let load = action == "load-names";
-        let action = if load { "home" } else { action };
+        let action = if load || action == "confirm-access" {
+            "home"
+        } else {
+            action
+        };
         let mut req = json!({"action":action,"version":self.session["version"],"key":self.session["key"],"id":self.selected});
         // The vault scope includes the proof used when it opened. A passkey for
         // another card must not change that scope on focus, copy or save.
@@ -666,9 +670,7 @@ impl Kitpass {
                 (self.account["strong"] == true || self.proof || self.directory["strong"] == true)
                     .into();
             if self.screen == Secrets {
-                if !(action == "catalog" && self.proof && self.directory["strong"] != true) {
-                    req["scope"] = self.directory["scope"].clone();
-                }
+                req["scope"] = self.directory["scope"].clone();
                 if action != "catalog" {
                     let item = &self.directory[if self.finder.request {
                         "requests"
@@ -776,6 +778,11 @@ impl Kitpass {
             return;
         };
         self.busy = !passive;
+        let load_card = (action == "load-names").then(|| {
+            let name = (!rows(&self.directory["entries"]).is_empty())
+                .then(|| text(&self.directory["requests"][self.secret_index]["card"]));
+            (text(&req["loadCard"]), name)
+        });
         let saved = matches!(action, "add-item" | "update-item").then(|| {
             Selection::Item(
                 text(&req["cardId"]),
@@ -798,14 +805,22 @@ impl Kitpass {
                 }
                 view.busy = false;
                 let standalone_load = action == "load-names" && !view.directory["vaults"].is_array();
-                let opening = matches!(action,"home"|"start"|"load-names") || action == "unlock" && view.screen == Secrets;
-                let challenge = view.screen == Secrets && view.proof && response["auth"] == "passkey";
+                let opening = matches!(action,"home"|"start"|"load-names"|"confirm-access") || action == "unlock" && view.screen == Secrets;
+                let loaded = load_card.is_some() && response["home"]["catalog"].is_object();
+                let challenge = view.screen == Secrets && (view.proof || load_card.is_some()) && response["auth"] == "passkey";
+                if challenge && action == "confirm-access" {
+                    view.perform("passkey-login", w, cx);
+                    return;
+                }
                 if opening && response["error"].is_string() && !challenge {
                     view.session = Value::Null;
                     view.stamp.clear();
                     view.account = Value::Null;
                     view.viewer.clear();
                     view.resume_search.clear();
+                    view.finder = Finder::default();
+                    view.return_list = Logins;
+                    view.selected.clear();
                     view.show(Connect, w, cx);
                 }
                 if standalone_load && response["home"]["catalog"].is_object() {
@@ -822,6 +837,21 @@ impl Kitpass {
                     view.notice = text(&response["notice"]);
                 }else{
                     view.receive(response, w, cx);
+                }
+                if loaded && let Some((card, name)) = load_card && view.screen == Secrets {
+                    // The previous result can be a login or a different card.
+                    view.finder.filter = Filter::All;
+                    if let Some(name) = name && view.read(FIND, cx).is_empty() {
+                        view.fields[FIND].update(cx, |s, cx| s.set_value(name, w, cx));
+                    }
+                    view.focus_search(w, cx);
+                    let chosen = view.hits(cx).iter().position(|hit|
+                        matches!(hit, Hit::Item(i) if view.directory["entries"][*i]["cardId"] == card)
+                    );
+                    view.finder.cursor = None;
+                    if let Some(index) = chosen {
+                        view.finder.select(index);
+                    }
                 }
                 cx.notify();
             });
@@ -882,9 +912,7 @@ impl Kitpass {
             // during a background refresh, and a row can move or disappear.
             let selected = self.finder.saved.take().or_else(|| {
                 if self.screen == Secrets {
-                    self.current_hit(cx)
-                        .filter(|hit| !self.finder.request || !matches!(hit, Hit::Request(_)))
-                        .map(|hit| self.selection(hit))
+                    self.current_hit(cx).map(|hit| self.selection(hit))
                 } else {
                     None
                 }
@@ -908,14 +936,21 @@ impl Kitpass {
                 self.directory = json!({"entries":[]});
             }
             self.directory["vaults"] = home["vaults"].take();
+            self.directory["unlock"] = home["unlock"].take();
+            self.directory["unavailable"] = home["notice"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+                .into();
             self.finder.request = false;
             if self.finder.filter == Filter::Access && rows(&self.directory["requests"]).is_empty()
             {
                 self.finder.filter = Filter::All;
+                self.finder.cursor = None;
             }
             if self.screen != Secrets {
                 self.show(Secrets, w, cx);
-            } else if let Some(selected) = selected {
+            }
+            if let Some(selected) = selected {
                 self.select_match(selected, cx);
             } else if self.finder.cursor.is_some() {
                 self.finder.reset();
@@ -1128,6 +1163,18 @@ impl Kitpass {
             return;
         }
         match action {
+            "card-access" => self.filter_items(Filter::Access, w, cx),
+            "confirm-access" => {
+                if self.screen != Secrets || self.directory["unlock"] != true {
+                    return;
+                }
+                if !self.directory["vaults"].is_array() {
+                    self.perform("catalog-passkey", w, cx);
+                } else if self.account["kind"] == "person" {
+                    self.proof = true;
+                    self.call("confirm-access", w, cx)
+                }
+            }
             "add-key" => self.edit_item(None, w, cx),
             "manual-extension" => {
                 self.directory["suggested"] = Value::Null;
@@ -1243,6 +1290,11 @@ impl Kitpass {
             "sign-in" | "passkey-login" => {
                 let strong = action == "passkey-login";
                 if self.screen == Secrets {
+                    self.finder.saved = if self.finder.cursor.is_none() {
+                        Some(Selection::Missing)
+                    } else {
+                        self.current_hit(cx).map(|hit| self.selection(hit))
+                    };
                     self.resume_search = self.read(FIND, cx);
                     self.return_list = Secrets;
                 } else if self.screen == NewVault {
@@ -1333,6 +1385,8 @@ impl Kitpass {
             "appearance" => "Choose a theme and color mode.",
             "settings" => "Search all visible items and logins.",
             "home" if self.screen == Secrets => "Refresh items and access from Kitshn.",
+            "confirm-access" => "Check your Kitshn session and confirm in the browser if needed.",
+            "card-access" => "See which cards hide item names.",
             "chrome-status" => "Connect or unlink the Chrome extension.",
             "copy-extension-path" => "Copy the path for Load unpacked in Chrome.",
             "manual-extension" => "Link a copy of Kitpass from another folder.",
@@ -1728,7 +1782,18 @@ impl Kitpass {
                                 text(&self.account["kind"])
                             )),
                     )
-                    .child(p.muted(text(&self.account["zone"])).truncate()),
+                    .child(
+                        p.muted(format!(
+                            "{}{}",
+                            if self.account["strong"] == true {
+                                "Passkey · "
+                            } else {
+                                ""
+                            },
+                            text(&self.account["zone"])
+                        ))
+                        .truncate(),
+                    ),
             );
         } else if vault && self.session["managed"] != true {
             footer = footer.child(p.muted("Locks after 5 min").px_2());

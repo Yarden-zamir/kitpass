@@ -24,11 +24,17 @@ npm run build
 npm run build:desktop
 ```
 
-Open `dist/Kitpass.app` on macOS or start `dist/kitpass-desktop` on a computer that has joined Kitshn. With an active session, **All items** opens directly. Start typing while the items load. In a terminal, use `./dist/kitpass home`.
+Open `dist/Kitpass.app` on macOS or start `dist/kitpass-desktop` on a computer that has joined Kitshn. **All items** searches the secrets and plain values your Kitshn account can see. Start typing while the list loads. You can use existing items without creating a login vault. In a terminal, use `./dist/kitpass home`.
 
-If Kitshn needs a session, select **Sign in with Kitshn**. Complete the browser prompt. Check the Member, type and zone in Kitpass. A machine or integration identity can take precedence over a personal session. Kitpass never switches to the machine identity on its own.
+If Kitshn needs a session, choose **Sign in with a passkey** to include protected items in the same sign-in. For ordinary access, choose **Sign in with Kitshn**. Complete the browser prompt and check the Member, type and zone in Kitpass. A machine or integration identity can take precedence over a personal session. Kitpass never switches to the machine identity on its own.
 
-**Use passkey** first checks for an active Kitshn passkey session. If Kitshn needs a new one, select **Confirm with passkey**. Match the codes before approval. Then select the item again. Kitpass does not automatically copy, fill or send an Ask after sign-in.
+Kitpass reuses your current Kitshn passkey session. **Passkey** appears beside your account while it is in use.
+
+- **Passkey needed** means Kitshn requires confirmation to check protected items. Select **Confirm with passkey**. In the Chrome popup, select **Open tab to confirm** first so the tab can stay open during sign-in.
+- **Some items need a passkey** means you can already use the visible items. Select **Use passkey** when you need the rest.
+- **Item names are hidden** means you can see cards whose keys Kitshn did not list. Open **Card access** on desktop or **Access** in Chrome to load names or copy a request for the owner.
+
+Match the codes before approving a passkey prompt. Kitpass returns to your search. Choose the item to copy, fill or send an Ask. In the terminal, run `kitshn login --passkey` only when prompted, then repeat `kitpass home`.
 
 **If the browser says the login belongs to another account**, cancel the attempt in Kitpass. Use the account shown in Kitpass for both Kitshn prompts. Switch the Access account in the browser profile that Kitshn opens, then retry. The browser can show a mismatch while Kitshn still waits for approval. If the browser never opens, check the default browser and `cloudflared`. The CLI fallback is `kitshn login` or `kitshn login --passkey`.
 
@@ -45,7 +51,7 @@ Check everyone who can access the vault. Select **Connect & open** to set the de
 
 Enter the number beside the vault name. Existing scripts can still pass a card ID to `connect`. For a new computer, sign in to Kitshn and select the same card. A recipient with access to a single login uses **Shared logins** or `kitpass shares`.
 
-To require a passkey, enforce it on the Kitshn Wires that grant access. Select **Use passkey** on a protected item. The CLI equivalent is `kitshn login --passkey` followed by `./dist/kitpass connect --passkey`. This reuses the Kitshn passkey session. Unlock does not ask for a fresh fingerprint. Lock clears the Kitpass view and leaves Kitshn signed in.
+To require a passkey, enforce it on the Kitshn Wires that grant access. Use `./dist/kitpass connect --passkey` to require a passkey for your local vault connection too. **Lock** clears the Kitpass view and leaves Kitshn signed in. **Unlock Kitpass** can reuse an active session.
 
 After a lock, choose **Unlock Kitpass**. The app waits for this action before it fetches your list again. A fresh app launch or browser session starts discovery again.
 

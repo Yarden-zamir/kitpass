@@ -391,7 +391,11 @@ fn main() {
         let sharing = std::env::var_os("KITPASS_TEST_SHARE").is_some();
         let device = std::env::var_os("KITPASS_TEST_DEVICE").is_some();
         cx.spawn_in(w, async move |this, cx| {
-            let mut step = if std::env::var_os("KITPASS_TEST_MANAGED").is_some() {
+            let mut step = if std::env::var_os("KITPASS_TEST_NARROW").is_some() {
+                -44
+            } else if std::env::var_os("KITPASS_TEST_CONFIRM").is_some() {
+                -32
+            } else if std::env::var_os("KITPASS_TEST_MANAGED").is_some() {
                 -20
             } else {
                 0
@@ -419,6 +423,10 @@ fn main() {
                             if let Some(login) = &v.login {
                                 if !login.code.is_empty() {
                                     assert_eq!(login.code, "DEMO-1234");
+                                    if matches!(step,-39 | -38 | -28) {
+                                        v.perform("cancel-login", w, cx);
+                                        return false;
+                                    }
                                     if let Ok(dir) = std::env::var("KITPASS_SHOTS") {
                                         w.render_to_image()
                                             .unwrap()
@@ -446,6 +454,149 @@ fn main() {
                                     .unwrap();
                             }
                             match step {
+                                -44 => {
+                                    assert!(v.account["strong"] == true && v.screen == Secrets);
+                                    assert!(matches!(v.current_hit(cx),Some(Hit::Vault(_))));
+                                    v.filter_items(Filter::Access,w,cx);
+                                    let hit = v.current_hit(cx).unwrap();
+                                    assert_eq!(v.hit_action(hit).0,"Load names");
+                                    v.activate_hit(hit,w,cx);
+                                }
+                                -43 => {
+                                    assert!(v.finder.filter == Filter::All);
+                                    assert!(matches!(v.hits(cx).first(),Some(Hit::Vault(_))));
+                                    let Some(Hit::Item(i)) = v.current_hit(cx) else { panic!("Lost the loaded item") };
+                                    assert_eq!(v.directory["entries"][i]["key"],"LIMITED");
+                                    shot(w,"narrow-loaded");
+                                    v.finder.saved = Some(v.selection(Hit::Item(i)));
+                                    v.viewer = "previous-account".into();
+                                    v.perform("home",w,cx);
+                                }
+                                -42 => {
+                                    assert!(v.screen == Connect && v.viewer.is_empty());
+                                    assert!(v.finder.saved.is_none() && v.resume_search.is_empty());
+                                    v.perform("home",w,cx);
+                                }
+                                -41 => {
+                                    assert!(v.screen == Secrets && v.account["strong"] == true);
+                                    v.filter_items(Filter::Access,w,cx);
+                                    let config = PathBuf::from(std::env::var_os("KITPASS_CONFIG_DIR").unwrap());
+                                    std::fs::write(config.parent().unwrap().join("proof-expired"),"").unwrap();
+                                    v.activate_hit(v.current_hit(cx).unwrap(),w,cx);
+                                }
+                                -40 => {
+                                    assert!(v.screen == Secrets && v.finder.filter == Filter::Access);
+                                    assert_eq!(v.auth,"passkey");
+                                    v.perform("passkey-login",w,cx);
+                                }
+                                -39 => {
+                                    assert!(v.screen == Secrets && v.finder.filter == Filter::Access);
+                                    assert!(matches!(v.current_hit(cx),Some(Hit::Request(_))));
+                                    v.filter_items(Filter::All,w,cx);
+                                    v.finder.cursor=None;
+                                    v.perform("confirm-access",w,cx);
+                                }
+                                -38 => {
+                                    assert!(v.screen == Secrets && v.auth.is_empty());
+                                    assert!(v.current_hit(cx).is_none() && !v.hits(cx).is_empty());
+                                    cx.quit();
+                                    return true;
+                                }
+                                -32 => {
+                                    assert!(v.screen == Connect && v.auth == "login");
+                                    let passkey = gpui_kit::base::test_support::find(w, &[], &ElementId::from("passkey-login")).unwrap();
+                                    assert!(passkey.visible());
+                                    shot(w,"sign-in");
+                                    v.perform("passkey-login",w,cx);
+                                }
+                                -31 => {
+                                    assert!(v.screen == Secrets && v.account["strong"] == true);
+                                    assert_eq!(v.hits(cx).len(),5);
+                                    let config = PathBuf::from(std::env::var_os("KITPASS_CONFIG_DIR").unwrap());
+                                    std::fs::write(config.parent().unwrap().join("proof-expired"), "").unwrap();
+                                    v.perform("home",w,cx);
+                                }
+                                -30 => {
+                                    assert!(v.screen == Secrets && v.session.is_null());
+                                    assert_eq!(v.account["email"], "member@example.invalid");
+                                    assert_eq!(v.directory["unlock"], true);
+                                    assert!(v.hits(cx).is_empty() && rows(&v.directory["requests"]).is_empty());
+                                    let confirm = gpui_kit::base::test_support::find(w, &[], &ElementId::from("confirm-access")).unwrap();
+                                    assert!(confirm.visible() && confirm.bounds().bottom() <= w.viewport_size().height);
+                                    shot(w, "passkey-needed");
+                                    w.resize(size(px(820.), px(660.)));
+                                }
+                                -29 => {
+                                    assert!(v.login.is_none());
+                                    shot(w, "passkey-needed-small");
+                                    v.filter_items(Filter::Values, w, cx);
+                                    v.field(FIND, "plain".into(), false, w, cx);
+                                    v.perform("confirm-access", w, cx);
+                                }
+                                -28 => {
+                                    assert!(v.screen == Secrets && v.login.is_none() && v.auth.is_empty());
+                                    assert_eq!(v.directory["unlock"], true);
+                                    assert!(v.finder.filter == Filter::Values);
+                                    assert_eq!(v.read(FIND, cx), "plain");
+                                    shot(w, "passkey-cancelled");
+                                    v.perform("confirm-access", w, cx);
+                                }
+                                -27 => {
+                                    assert!(v.screen == Secrets && v.account["strong"] == true);
+                                    assert_eq!(v.directory["unlock"], false);
+                                    assert!(v.finder.filter == Filter::Values);
+                                    assert_eq!(v.read(FIND, cx), "plain");
+                                    assert_eq!(v.hits(cx).len(), 1);
+                                    assert!(v.current_hit(cx).is_some());
+                                    shot(w, "passkey-confirmed");
+                                    v.perform("lock", w, cx);
+                                }
+                                -26 => {
+                                    assert!(v.screen == Connect && v.locked && v.account.is_null());
+                                    v.perform("home", w, cx);
+                                }
+                                -25 => {
+                                    assert!(v.screen == Secrets && v.account["strong"] == true);
+                                    assert_eq!(v.hits(cx).len(), 5);
+                                    shot(w, "passkey-reused");
+                                    let config = PathBuf::from(std::env::var_os("KITPASS_CONFIG_DIR").unwrap());
+                                    std::fs::write(config.parent().unwrap().join("proof-expired"), "").unwrap();
+                                    v.perform("home", w, cx);
+                                }
+                                -24 => {
+                                    assert!(v.account["strong"] == false && v.hits(cx).is_empty());
+                                    assert_eq!(v.directory["unlock"], true);
+                                    v.directory["entries"] = json!([{"kind":"value","card":"Personal","key":"CITY","room":"Home","access":"Copy"}]);
+                                    cx.notify();
+                                }
+                                -23 => {
+                                    assert_eq!(v.hits(cx).len(), 1);
+                                    shot(w, "passkey-mixed");
+                                    v.directory["unlock"] = false.into();
+                                    v.directory["entries"] = json!([]);
+                                    v.directory["requests"] = json!([{"card":"Build tools","room":"Personal","access":"View only"}]);
+                                    cx.notify();
+                                }
+                                -22 => {
+                                    shot(w, "names-hidden");
+                                    v.perform("card-access", w, cx);
+                                }
+                                -21 => {
+                                    assert!(v.finder.filter == Filter::Access);
+                                    assert_eq!(v.hits(cx).len(), 1);
+                                    // A copied request can disappear during a passive refresh.
+                                    // Never retarget Return to the first unrelated item.
+                                    v.finder.request = true;
+                                    assert!(matches!(v.current_hit(cx),Some(Hit::Request(_))));
+                                    v.receive(json!({"home":{
+                                        "account":v.account, "viewer":v.viewer, "vaults":[], "unlock":false,
+                                        "catalog":{"entries":[{"cardId":"other","card":"Other","room":"Home","kind":"value","key":"CITY","access":"Copy"}],"requests":[]}
+                                    }}),w,cx);
+                                    assert!(v.finder.filter == Filter::All && v.hits(cx).len()==1);
+                                    assert!(v.current_hit(cx).is_none());
+                                    cx.quit();
+                                    return true;
+                                }
                                 -20 => {
                                     assert!(v.screen == Connect);
                                     assert!(v.account.is_null());

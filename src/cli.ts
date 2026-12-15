@@ -1,7 +1,7 @@
 import { home } from "./home";
-import { enforced, LoginRequired, usePasskey } from "./native";
+import { LoginRequired, usePasskey } from "./native";
 import { signIn } from "./auth";
-import { catalog, useItem, writeItem } from "./catalog";
+import { browse, catalog, useItem, writeItem } from "./catalog";
 import { managed, daemon } from "./native";
 import {
   snapshot,
@@ -50,7 +50,7 @@ import {
   revoke,
   removeShared,
   requestStatus,
-  vaults,
+  visibleVaults,
   selectedVault,
   keyAction,
 } from "./sharing";
@@ -58,7 +58,7 @@ import { connection, configure, trust, openDevice } from "./native";
 
 const help = `Kitpass · logins, secrets and values for Kitshn
 
-  kitpass home                 Show named items and available login vaults
+  kitpass home [--passkey]     Show named items and available login vaults
   kitpass chrome EXTENSION_ID [--items|--secrets]  Link Chrome, optionally across cards
   kitpass secrets [--passkey]  List visible Kitshn secrets and access
   kitpass values [--passkey]   List plain value names without their contents
@@ -100,6 +100,7 @@ const help = `Kitpass · logins, secrets and values for Kitshn
   kitpass passwd KEYFILE        Change password and recovery key
   kitpass recover KEYFILE       Reset with the old recovery key
 
+Kitpass reuses your Kitshn passkey session. Use --passkey to require it.
 Kitshn vaults need no init, password or recovery file. Use KITPASS_VAULT to override the saved vault.
 Key files, link, passwd, recover and rekey apply only to independently encrypted site vaults.
 All prompts hide input. Keep key files offline. Use new paths for output.`;
@@ -162,6 +163,9 @@ async function protect(data: string, path = arg) {
   }
 }
 const clean = (s: string) => s.replace(/[\p{Cc}\p{Cf}]/gu, "");
+const unlockHint =
+  "Unlock protected items with kitshn login --passkey, then run kitpass home.";
+const accessHint = "Some cards hide item names. Run kitpass access.";
 async function main() {
   if (cmd === "--version") return console.log(version);
   if (cmd?.startsWith("chrome-extension://")) return await chromeHost(cmd);
@@ -206,10 +210,16 @@ async function main() {
     cmd === "home"
   ) {
     check(!arg || arg === "--passkey", "Use kitpass home [--passkey].");
-    const page = await home(arg === "--passkey");
+    const strong = arg === "--passkey";
+    const page = await home({ strong, strict: strong });
     console.log(
       clean(
-        [page.account.name, page.account.kind, page.account.zone].join(" · "),
+        [
+          page.account.name,
+          page.account.kind,
+          page.account.zone,
+          ...(page.account.strong ? ["Passkey"] : []),
+        ].join(" · "),
       ),
     );
     for (const v of page.vaults)
@@ -234,9 +244,21 @@ async function main() {
         ),
       );
     if (page.notice) console.error(page.notice);
-    if (!page.vaults.length && !page.catalog?.entries.length)
+    if (page.unlock && !page.notice) {
+      if (page.catalog?.entries.length || page.vaults.some((v) => !v.protected))
+        console.error(unlockHint);
+      else console.log(unlockHint);
+    } else if (
+      !page.notice &&
+      !page.vaults.length &&
+      !page.catalog?.entries.length
+    )
       console.log(
-        "No named items yet. Use kitpass access to check card permissions.",
+        page.catalog?.requests.length
+          ? accessHint
+          : page.catalog?.destinations.length
+            ? "No items yet. Run kitpass add-item value to save your first value."
+            : "No visible items. Check your account and access in Kitshn.",
       );
     return;
   }
@@ -255,10 +277,12 @@ async function main() {
     const list = await catalog(strong);
     let choices = list.destinations;
     if (add) {
-      check(
-        choices.length,
-        "No writable private cards. Create a vault in Kitpass.",
-      );
+      if (!choices.length)
+        throw new Problem(
+          list.unlocksDestination()
+            ? list.notice || unlockHint
+            : "No writable private cards. Create a vault in Kitpass.",
+        );
       for (const [i, c] of choices.entries())
         console.error(clean(i + 1 + ". " + c.room + " / " + c.card));
       const index = Number(await prompt("Choose a card number")) - 1;
@@ -270,7 +294,9 @@ async function main() {
     }
     check(
       choices.length === 1,
-      "Choose one private card by name or Room / Card.",
+      !add && !choices.length && list.unlocksDestination(args[0])
+        ? list.notice || unlockHint
+        : "Choose one private card by name or Room / Card.",
     );
     const card = choices[0];
     const key = add ? (await prompt("Key name")).trim() : args[1];
@@ -305,7 +331,7 @@ async function main() {
     const result = await writeItem({
       action: cmd,
       kind,
-      strong,
+      strong: strong || card.protected,
       secretKey: key,
       cardId: card.cardId,
       revision: card.revision,
@@ -328,6 +354,7 @@ async function main() {
         "Use kitpass " + cmd + " [--passkey].",
       );
       const list = await catalog(strong);
+      if (list.notice) console.error(list.notice);
       if (cmd === "access") {
         if (args.length) {
           const choices = list.requests.filter(
@@ -335,9 +362,15 @@ async function main() {
               c.access === "Load names" &&
               [c.card, c.room + " / " + c.card].includes(args[0]),
           );
-          check(choices.length === 1, "Choose one card marked Load names.");
+          check(
+            choices.length === 1,
+            list.unlock ? unlockHint : "Choose one card marked Load names.",
+          );
           const cardId = choices[0].cardId;
-          const updated = await catalog(strong, { cardId, scope: list.scope });
+          const updated = await catalog(list.strong, {
+            cardId,
+            scope: list.scope,
+          });
           check(!updated.notice, updated.notice ?? "");
           for (const row of updated.entries.filter((e) => e.cardId === cardId))
             console.log(clean([row.key, row.kind, row.access].join("  ")));
@@ -347,14 +380,25 @@ async function main() {
           console.log(
             clean([card.room + " / " + card.card, card.access].join("  ")),
           );
-        if (!list.requests.length)
+        if (list.notice) return;
+        if (list.unlock && list.requests.length) console.error(unlockHint);
+        else if (list.unlock) console.log(unlockHint);
+        else if (!list.requests.length)
           console.log("No cards need a listing request.");
         return;
       }
       const rows = list.entries.filter(
         (e) => e.kind === (cmd === "values" ? "value" : "secret"),
       );
-      if (!rows.length) console.log("No visible Kitshn " + cmd + ".");
+      if (!rows.length && !list.notice)
+        console.log(
+          list.unlock
+            ? unlockHint
+            : list.requests.length
+              ? accessHint
+              : "No visible Kitshn " + cmd + ".",
+        );
+      else if (list.unlock && !list.notice) console.error(unlockHint);
       for (const row of rows)
         console.log(
           [row.room + " / " + row.card, row.key, row.access]
@@ -394,7 +438,9 @@ async function main() {
     );
     check(
       matching.size === 1,
-      "Choose one visible card by name or Room / Card.",
+      !matching.size && list.unlock
+        ? unlockHint
+        : "Choose one visible card by name or Room / Card.",
     );
     const result = useItem(
       list,
@@ -409,7 +455,10 @@ async function main() {
     return output(result.copy);
   }
   if (cmd === "vaults" && !extra.length && (!arg || arg === "--passkey")) {
-    for (const card of vaults(enforced || arg === "--passkey"))
+    const page = await browse(arg === "--passkey", { vaultsOnly: true });
+    if (page.notice) console.error(page.notice);
+    else if (page.unlock) console.error(unlockHint);
+    for (const card of visibleVaults(page.map, page.strong))
       console.log(
         process.stdout.isTTY
           ? clean(card.room + " / " + card.name)
@@ -419,10 +468,15 @@ async function main() {
   }
   if (cmd === "connect" || cmd === "connect-site") {
     const args = process.argv.slice(3);
-    const strong = args.at(-1) === "--passkey";
+    let strong = args.at(-1) === "--passkey";
     if (strong) args.pop();
     if (cmd === "connect" && !args.length) {
-      const choices = vaults(strong);
+      const page = await browse(strong, { vaultsOnly: true });
+      const choices = visibleVaults(page.map, page.strong);
+      if (page.notice && !choices.length) throw new Problem(page.notice);
+      if (page.unlock && !choices.length) throw new LoginRequired("passkey");
+      if (page.notice) console.error(page.notice);
+      else if (page.unlock) console.error(unlockHint);
       check(
         choices.length,
         "No eligible login vaults. Use kitpass secrets to browse cards.",
@@ -436,7 +490,9 @@ async function main() {
         Number.isSafeInteger(n) && choices[n - 1],
         "Choose a listed vault.",
       );
-      args.push(selectedVault(choices[n - 1].choice, strong).id);
+      const selected = selectedVault(choices[n - 1].choice, page.strong);
+      args.push(selected.id);
+      strong ||= selected.requiresProof;
     }
     check(
       args.length === 1 || (cmd === "connect-site" && args.length === 2),
