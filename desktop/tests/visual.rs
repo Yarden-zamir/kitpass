@@ -341,6 +341,23 @@ fn check_finder(
         }
         41 => {
             assert!(v.screen == Editor && v.return_list == Secrets);
+            assert!(!v.favorite);
+            v.perform("toggle-favorite", w, cx);
+            assert!(v.favorite);
+            assert_eq!(v.request("save", cx).unwrap()["entry"]["favorite"], true);
+            v.perform("toggle-favorite", w, cx);
+            assert!(!v.favorite);
+            assert_eq!(
+                extract_ask_url(
+                    "Waiting for Kitshn approval. https://kitshn.example.invalid/ask/abc_123. After approval, repeat."
+                ),
+                Some("https://kitshn.example.invalid/ask/abc_123".into())
+            );
+            assert_eq!(extract_ask_url("http://insecure.invalid/ask/abc"), None);
+            assert_eq!(
+                extract_ask_url("https://kitshn.example.invalid/other/abc"),
+                None
+            );
             set("Title", "Zulu example", v, w, cx);
             set("Website", "https://zulu.invalid", v, w, cx);
             set("Username", "example", v, w, cx);
@@ -353,6 +370,9 @@ fn check_finder(
                 "{}",
                 v.notice
             );
+            assert_eq!(v.notice_kind, NoticeKind::Success);
+            v.perform("dismiss-notice", w, cx);
+            assert!(v.notice.is_empty());
             assert_eq!(v.read(FIND, cx), "");
             let Hit::Login(i) = v.current_hit(cx).unwrap() else {
                 panic!("Missing saved login")
@@ -372,6 +392,18 @@ fn check_finder(
         44 => {
             assert!(v.screen == Secrets);
             assert_eq!(rows(&v.session["items"]).len(), 1);
+            v.perform("vault", w, cx);
+        }
+        45 => {
+            assert!(v.screen == Logins && v.directory["vaults"].is_array());
+            v.selected = text(&v.session["items"][0]["id"]);
+            v.perform("copy-user", w, cx);
+        }
+        46 => {
+            assert!(v.notice.starts_with("Copied."), "{}", v.notice);
+            assert_eq!(v.notice_kind, NoticeKind::Success);
+            v.filter_items(Filter::Values, w, cx);
+            assert!(v.screen == Secrets && v.finder.filter == Filter::Values);
             v.perform("vault", w, cx);
         }
         _ => {

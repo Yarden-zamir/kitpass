@@ -115,10 +115,14 @@ export function SharedView({
         )
       ) : (
         <>
-          <h2>{list.name}</h2>
+          {list.name !== "Shared logins" ? (
+            <h2>{list.name}</h2>
+          ) : (
+            <div className="caption">Vault · {list.name}</div>
+          )}
           {!list.entries.length && <p>No shared logins.</p>}
           {list.entries.map((row) => (
-            <div key={row.key}>
+            <div key={row.key} className="shared-card">
               {row.oneShot ? (
                 <p>
                   {row.label} · Copy or fill directly. One approval can cover a
@@ -148,6 +152,7 @@ export function SharedView({
                     {page &&
                       (row.oneShot || page.origin === preview?.origin) && (
                         <Button
+                          className="primary"
                           tip="Fill this shared login."
                           onClick={() => run(() => useLogin(row, "fill"))}
                         >
@@ -155,6 +160,12 @@ export function SharedView({
                         </Button>
                       )}
                     <Button
+                      className={
+                        page &&
+                        (row.oneShot || page.origin === preview?.origin)
+                          ? ""
+                          : "primary"
+                      }
                       tip="Read this shared password from Kitshn now."
                       onClick={() => run(() => useLogin(row, "copy"))}
                     >

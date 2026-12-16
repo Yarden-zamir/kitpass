@@ -1,4 +1,5 @@
 import React, { useRef, useEffect, useState } from "react";
+import { User } from "lucide-react";
 import type { Account } from "./auth";
 import { Button } from "./appearance";
 import { popup } from "./browser";
@@ -87,18 +88,27 @@ export function SignIn({
     return (
       <>
         <h1>Finish in your browser</h1>
-        <p role="status">Return here after you approve Kitshn sign-in.</p>
+        <p role="status">
+          Approve in the browser window Kitshn opened, then return here.
+        </p>
         {code && (
           <>
+            {member && (
+              <div className="account-chip">
+                <User />
+                <span>{member}</span>
+              </div>
+            )}
+            <code className="verify-code">{code}</code>
             <p>
-              Use {member || "the same account"} in both prompts. If the
-              accounts differ, cancel and retry in the matching browser profile.
-              Approve only if the codes match.
+              Match this code before approving, and use{" "}
+              {member || "the same account"} in both prompts. If the accounts
+              differ, cancel and retry in the matching browser profile.
             </p>
-            <code>{code}</code>
           </>
         )}
         <Button
+          className="quiet"
           tip="Stop this sign-in attempt."
           onClick={() => {
             cancel();
@@ -113,7 +123,10 @@ export function SignIn({
     <>
       <h1>{strong ? "Confirm with a passkey" : "Sign in to Kitshn"}</h1>
       {strong && (
-        <p>Use {member || "the same account"} in both browser prompts.</p>
+        <div className="account-chip">
+          <User />
+          <span>Use {member || "the same account"} in both browser prompts.</span>
+        </div>
       )}
       {!strong && !popup && <p>Use a passkey to include protected items.</p>}
       {popup ? (
@@ -140,7 +153,11 @@ export function SignIn({
           Sign in with a passkey
         </Button>
       )}
-      <Button tip="Check Kitshn again." onClick={() => verify(false)}>
+      <Button
+        className="quiet"
+        tip="Check Kitshn again."
+        onClick={() => verify(false)}
+      >
         {strong ? "Back" : "Try again"}
       </Button>
     </>

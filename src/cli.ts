@@ -58,51 +58,57 @@ import { connection, configure, trust, openDevice } from "./native";
 
 const help = `Kitpass · logins, secrets and values for Kitshn
 
+Everyday:
   kitpass home [--passkey]     Show named items and available login vaults
-  kitpass chrome EXTENSION_ID [--items|--secrets]  Link Chrome, optionally across cards
   kitpass secrets [--passkey]  List visible Kitshn secrets and access
   kitpass values [--passkey]   List plain value names without their contents
-  kitpass access [--passkey]   Show cards where key names need more access
-  kitpass access "Room / Card" Load names for one card. Kitshn also returns readable plain values
-  kitpass value "Room / Card" KEY [--passkey]   Pipe a plain value
   kitpass secret "Room / Card" KEY [--passkey]  Pipe one secret or start a Kitshn Ask
-  kitpass add-item secret|value [--passkey]  Choose a card and enter the new key and content
+  kitpass value "Room / Card" KEY [--passkey]   Pipe a plain value
+  kitpass add-item secret|value [--passkey]     Choose a card and enter a new key and content
   kitpass update-item|delete-item "Room / Card" KEY [--passkey]  Change a stored item
+  kitpass access [--passkey]   Show cards where key names need more access
+  kitpass access "Room / Card" Load names for one card (Kitshn also returns readable plain values)
   kitpass wire-request "Room / Card" [KEY [secret|value]] [--passkey]  Draft a request for the owner
+  kitpass chrome EXTENSION_ID [--items|--secrets]  Link Chrome, optionally across cards
+
+Logins:
   kitpass vaults [--passkey]   Find private Kitshn vaults and shared logins
   kitpass connect [--passkey]  Choose a login vault by Room and name
-  kitpass connect-site CARD [SHARES] [--passkey]  Use independent encryption
-  kitpass restore FILE          Restore a Kitshn backup to its empty vault
-  kitpass stop-restore          Stop an interrupted restore and keep saved entries
-  kitpass request ID            Show an Ask and its Kitshn review page
-  kitpass test KEY              Start the key’s configured test Action
-  kitpass rotate KEY            Start the key’s configured rotation Action
-  kitpass shares                Show shared keys, direct Wires and requests
-  kitpass share ID              Give timed access to one saved login
+  kitpass list                 List titles, origins and IDs
+  kitpass search               Prompt for a search term
+  kitpass add                  Add a login
+  kitpass edit ID              Update a login
+  kitpass favorite ID          Toggle a favorite
+  kitpass get ID               Pipe the password to another program
+  kitpass remove ID            Delete after confirmation
+  kitpass generate [LENGTH]    Pipe a random password to another program
+  kitpass import CSV           Preview, then skip or update duplicates
+  kitpass backup FILE          Save an encrypted snapshot
+  kitpass restore FILE         Restore a Kitshn backup to its empty vault
+  kitpass stop-restore         Stop an interrupted restore and keep saved entries
+
+Sharing:
+  kitpass shares               Show shared keys, direct Wires and requests
+  kitpass share ID             Give timed access to one saved login
   kitpass shared KEY [--passkey]  Pipe one shared password after a fresh Kitshn read
-  kitpass revoke WIRE           Withdraw one direct login Wire
-  kitpass unshare KEY           Delete a shared copy after revocation
-  kitpass init KEYFILE          Independent mode only. Create a device vault
-  kitpass link                  Trust this device with a recovery key
-  kitpass rekey KEYFILE         Rotate keys and trust only this device
+  kitpass revoke WIRE          Withdraw one direct login Wire
+  kitpass unshare KEY          Delete a shared copy after revocation
+  kitpass request ID           Show an Ask and its Kitshn review page
+  kitpass test KEY             Start the key’s configured test Action
+  kitpass rotate KEY           Start the key’s configured rotation Action
+
+Independent vaults:
+  kitpass connect-site CARD [SHARES] [--passkey]  Use independent encryption
+  kitpass init KEYFILE         Create a device vault
   kitpass init-password KEYFILE Create a password vault instead
-  kitpass list                  List titles, origins and IDs
-  kitpass search                Prompt for a search term
-  kitpass add                   Add a login
-  kitpass edit ID               Update a login
-  kitpass favorite ID           Toggle a favorite
-  kitpass get ID                Pipe the password to another program
-  kitpass remove ID             Delete after confirmation
-  kitpass generate [LENGTH]     Pipe a random password to another program
-  kitpass import CSV            Preview, then skip or update duplicates
-  kitpass backup FILE           Save an encrypted snapshot
-  kitpass restore FILE KEYFILE  Restore to a new device vault and save its new key
-  kitpass passwd KEYFILE        Change password and recovery key
-  kitpass recover KEYFILE       Reset with the old recovery key
+  kitpass link                 Trust this device with a recovery key
+  kitpass rekey KEYFILE        Rotate keys and trust only this device
+  kitpass passwd KEYFILE       Change password and recovery key
+  kitpass recover KEYFILE      Reset with the old recovery key
+  kitpass restore FILE KEYFILE Restore to a new device vault and save its new key
 
 Kitpass reuses your Kitshn passkey session. Use --passkey to require it.
 Kitshn vaults need no init, password or recovery file. Use KITPASS_VAULT to override the saved vault.
-Key files, link, passwd, recover and rekey apply only to independently encrypted site vaults.
 All prompts hide input. Keep key files offline. Use new paths for output.`;
 
 const [cmd, arg, ...extra] = process.argv.slice(2);
@@ -222,27 +228,39 @@ async function main() {
         ].join(" · "),
       ),
     );
-    for (const v of page.vaults)
-      console.log(
+    const table: string[][] = [
+      ...page.vaults.map((v) => [
+        clean(v.room + " / " + v.name),
+        clean(v.owner ? "Login vault" : "Shared logins"),
+        "",
         clean(
-          [
-            v.room + " / " + v.name,
-            v.owner ? "Login vault" : "Shared logins",
-            v.protected ? "Passkey" : v.connected ? "Connected" : "Available",
-          ].join("  "),
+          v.protected ? "Passkey" : v.connected ? "Connected" : "Available",
         ),
+      ]),
+      ...(page.catalog?.entries ?? []).map((item) => [
+        clean(item.room + " / " + item.card),
+        clean(item.key),
+        clean(item.kind),
+        clean(item.access),
+      ]),
+    ];
+    if (process.stdout.isTTY && table.length) {
+      const widths = [0, 1, 2].map((col) =>
+        Math.max(...table.map((row) => row[col].length)),
       );
-    for (const item of page.catalog?.entries ?? [])
-      console.log(
-        clean(
-          [
-            item.room + " / " + item.card,
-            item.key,
-            item.kind,
-            item.access,
-          ].join("  "),
-        ),
-      );
+      for (const row of table) {
+        const cols = [
+          row[0].padEnd(widths[0]),
+          row[1].padEnd(widths[1]),
+          ...(widths[2] ? [row[2].padEnd(widths[2])] : []),
+          row[3],
+        ];
+        console.log(cols.join("  "));
+      }
+    } else {
+      for (const row of table)
+        console.log(row.filter(Boolean).join("  "));
+    }
     if (page.notice) console.error(page.notice);
     if (page.unlock && !page.notice) {
       if (page.catalog?.entries.length || page.vaults.some((v) => !v.protected))

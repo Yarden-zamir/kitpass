@@ -38,8 +38,10 @@ import {
   Users,
   Library,
   ArrowRight,
+  Bell,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FileUp,
@@ -57,6 +59,7 @@ import {
   ChevronLeft,
   RefreshCw,
   Check,
+  X,
 } from "lucide-react";
 import {
   fileLimit,
@@ -906,6 +909,10 @@ function App() {
       <Expand />
     </Button>
   );
+  const pendingNotice = notice.startsWith("Waiting for Kitshn approval");
+  const askLink = pendingNotice
+    ? notice.match(/https:\/\/[a-z0-9.-]+(?::\d+)?\/ask\/[a-z0-9_-]+/i)?.[0]
+    : undefined;
   const feedback = (
     <>
       {error && (
@@ -914,9 +921,25 @@ function App() {
         </div>
       )}
       {notice && (
-        <div role="status" className="notice">
-          <Check />
-          {notice}
+        <div
+          role="status"
+          className={pendingNotice ? "notice pending" : "notice"}
+        >
+          {pendingNotice ? <Bell /> : <Check />}
+          <span className="notice-text">
+            {askLink ? notice.replace(askLink, "").replace(/\s{2,}/g, " ").trim() : notice}
+          </span>
+          {askLink && (
+            <a
+              className="notice-link"
+              href={askLink}
+              target="_blank"
+              rel="noreferrer noopener"
+            >
+              Open request
+              <ExternalLink />
+            </a>
+          )}
         </div>
       )}
     </>
@@ -1180,11 +1203,20 @@ function App() {
             ) : (
               <>
                 <h1>Link Chrome</h1>
-                <p>
-                  In Kitpass desktop, select <strong>Link Chrome</strong>. For
-                  the standard Mac folder, choose{" "}
-                  <strong>Link extension</strong>.
-                </p>
+                <ol className="steps">
+                  <li>
+                    In Kitpass desktop, select <strong>Link Chrome</strong>. For
+                    the standard Mac folder, choose{" "}
+                    <strong>Link extension</strong>.
+                  </li>
+                  <li>
+                    Turn on <strong>Allow secrets and values</strong> to fill
+                    ordinary fields or use Kitpass without a login vault.
+                  </li>
+                  <li>
+                    Return here and select <strong>Try again</strong>.
+                  </li>
+                </ol>
                 <details className="manual-link">
                   <summary>Need a link ID?</summary>
                   <code>{chrome.runtime.id}</code>
@@ -1195,10 +1227,6 @@ function App() {
                     Copy link ID
                   </Button>
                 </details>
-                <p>
-                  Choose <strong>Allow secrets and values</strong> to fill
-                  ordinary fields or use Kitpass without a login vault.
-                </p>
                 <Button
                   className="primary"
                   tip="Check the desktop link."
@@ -1342,9 +1370,10 @@ function App() {
       </Button>
     ));
   function actions(item: LoginSummary) {
+    const onSite = item.origin === page?.origin;
     return (
       <div className="actions">
-        {item.origin === page?.origin && (
+        {onSite && (
           <Button
             tip="Fill this login on the current site."
             className="primary"
@@ -1357,6 +1386,7 @@ function App() {
         <Button
           tip="Copy the password."
           aria-label="Copy password"
+          className={onSite ? "" : "primary"}
           onClick={() => useLogin(item, false)}
         >
           <Copy />
@@ -1392,8 +1422,8 @@ function App() {
           </Button>
         </div>
         <nav>
-          {nav}
           {browseButton}
+          {nav}
         </nav>
         <div className="lower">
           <footer
@@ -1815,11 +1845,56 @@ function App() {
                   ref={filter}
                   placeholder="Search your vault"
                   value={query}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || busy) return;
+                    if (e.key === "Escape" && query) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      Q("");
+                      S("");
+                      return;
+                    }
+                    if (!list.length) return;
+                    const idx = Math.max(
+                      0,
+                      list.findIndex((item) => item === current),
+                    );
+                    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                      e.preventDefault();
+                      const next = Math.min(
+                        Math.max(0, idx + (e.key === "ArrowUp" ? -1 : 1)),
+                        list.length - 1,
+                      );
+                      S(list[next].id);
+                    } else if (e.key === "Enter" && current) {
+                      e.preventDefault();
+                      if (e.shiftKey) {
+                        if (current.username) useLogin(current, false, true);
+                      } else {
+                        useLogin(current, current.origin === page?.origin);
+                      }
+                    }
+                  }}
                   onChange={(e) => {
                     Q(e.target.value);
                     S("");
                   }}
                 />
+                {!!query && (
+                  <Button
+                    type="button"
+                    className="icon"
+                    tip="Clear your search."
+                    aria-label="Clear search"
+                    onClick={() => {
+                      Q("");
+                      S("");
+                      filter.current?.focus();
+                    }}
+                  >
+                    <X />
+                  </Button>
+                )}
               </div>
               {!current ? (
                 <div className="empty">
@@ -1949,7 +2024,7 @@ function App() {
                     >
                       Password
                     </div>
-                    <p>••••••••••••</p>
+                    <p className="secret-dots">••••••••••••</p>
                     {current.note && (
                       <>
                         <div

@@ -12,6 +12,7 @@ import {
   Search,
   TextCursorInput,
   UnlockKeyhole,
+  User,
   X,
 } from "lucide-react";
 import type { Catalog, Entry, Kind } from "./catalog";
@@ -264,7 +265,7 @@ type Props = {
   refresh: (strong?: boolean, card?: Source, position?: FinderPosition) => void;
   use: (row: Entry | Source, fill: boolean) => void;
   open: (createLogin?: boolean) => void;
-  useLogin: (item: LoginSummary, fill: boolean) => void;
+  useLogin: (item: LoginSummary, fill: boolean, username?: boolean) => void;
   save: (req: EditItem, done: () => void) => void;
   inspect: (show: (form: FormTarget) => void) => void;
   fill: (
@@ -375,12 +376,19 @@ export function Finder({
       Passkey: "Passkey",
       "Passkey + Ask": "Passkey, then ask",
     }[item.access];
+    const accessNote = {
+      Copy: "",
+      Ask: " · Approval needed",
+      "View only": " · View only",
+      Passkey: " · Passkey",
+      "Passkey + Ask": " · Passkey & approval",
+    }[item.access];
     add({
       id: itemId(item.cardId, item.kind, item.key),
       item,
       title: item.key,
       kind: plain ? "Value" : "Secret",
-      sub: item.room + " / " + item.card,
+      sub: item.room + " / " + item.card + accessNote,
       label,
       rank: item.access === "Copy" ? 2 : 3,
       action: () =>
@@ -419,6 +427,7 @@ export function Finder({
       const row = results[index];
       if (e.shiftKey) {
         if (row.canFill && row.item) use(row.item, true);
+        else if (row.login?.username) useLogin(row.login, false, true);
         return;
       }
       setCursor(row.id);
@@ -439,6 +448,16 @@ export function Finder({
   if (catalog) available.push("Secrets");
   if (catalog && !legacy) available.push("Values");
   if (catalog?.requests.length) available.push("Access");
+  const secretCount = entries.filter((e) => e.kind === "secret").length;
+  const valueCount = entries.filter((e) => e.kind === "value").length;
+  const loginCount = managed ? managed.items.length : vault ? 1 : 0;
+  const counts: Record<Facet, number> = {
+    All: loginCount + entries.length,
+    Logins: loginCount,
+    Secrets: secretCount,
+    Values: valueCount,
+    Access: catalog?.requests.length ?? 0,
+  };
   useEffect(() => {
     if (!busy && !available.includes(facet)) {
       setFacet("All");
@@ -578,6 +597,7 @@ export function Finder({
                 {available.map((name) => (
                   <Button
                     key={name}
+                    aria-label={name}
                     tip={
                       name === "Access"
                         ? "Request access to key names."
@@ -591,6 +611,11 @@ export function Finder({
                     }}
                   >
                     {name}
+                    {counts[name] > 0 && (
+                      <span className="facet-count" aria-hidden="true">
+                        {counts[name]}
+                      </span>
+                    )}
                   </Button>
                 ))}
               </div>
@@ -645,7 +670,10 @@ export function Finder({
                     </small>
                   </>
                 ) : (
-                  <span>Some items need a passkey.</span>
+                  <span>
+                    <KeyRound />
+                    Some items need a passkey.
+                  </span>
                 )}
                 <Button
                   disabled={busy}
@@ -752,6 +780,17 @@ export function Finder({
                       </span>
                     </Button>
                     <div className="item-actions">
+                      {!popup && row.login?.username && (
+                        <Button
+                          className="icon quiet"
+                          disabled={busy}
+                          tip="Copy username (⇧↵)."
+                          aria-label={"Copy username · " + row.login.name}
+                          onClick={() => useLogin(row.login!, false, true)}
+                        >
+                          <User />
+                        </Button>
+                      )}
                       {canEdit && (
                         <Button
                           className="icon"
@@ -830,9 +869,11 @@ export function Finder({
                 <span>
                   {results[index]?.canFill
                     ? "↵ Copy   ⇧↵ Fill field"
-                    : results[index]
-                      ? "↑ ↓ Choose   ↵ " + results[index].label
-                      : results.length > 0 && "↑ ↓ Choose an item"}
+                    : results[index]?.login?.username
+                      ? "↵ " + results[index].label + "   ⇧↵ Copy user"
+                      : results[index]
+                        ? "↑ ↓ Choose   ↵ " + results[index].label
+                        : results.length > 0 && "↑ ↓ Choose an item"}
                 </span>
               </footer>
             )}

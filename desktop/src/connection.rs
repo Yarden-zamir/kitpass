@@ -65,36 +65,73 @@ impl Kitpass {
         let p = self.palette;
         let mut panel = p.card().w(px(470.)).gap_3();
         if let Some(attempt) = &self.login {
-            panel = panel.child(title("Finish in your browser")).child(p.muted(
-                "Use the browser window that Kitshn opened. Return here after you approve.",
-            ));
+            panel = panel
+                .child(title("Finish in your browser"))
+                .child(p.muted(
+                    "Approve in the browser window that Kitshn opened, then return here.",
+                ));
             if !attempt.code.is_empty() {
                 if self.account["name"].is_string() {
-                    panel = panel.child(p.muted(format!(
-                        "Current Kitshn Member · {}",
-                        text(if self.account["email"].is_string() {
-                            &self.account["email"]
-                        } else {
-                            &self.account["name"]
-                        })
-                    )));
+                    let who = text(if self.account["email"].is_string() {
+                        &self.account["email"]
+                    } else {
+                        &self.account["name"]
+                    });
+                    panel = panel.child(
+                        p.surface().bg(p.raised).px_3().py_2().child(
+                            row()
+                                .gap_2()
+                                .child(IconName::User)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_family("JetBrains Mono")
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(who),
+                                ),
+                        ),
+                    );
                 }
                 panel = panel
-                    .child(p.muted("Use the same account in both prompts. If the accounts differ, cancel and retry in the matching browser profile. Approve only if the codes match."))
-                    .child(title(attempt.code.clone()));
+                    .child(
+                        div()
+                            .w_full()
+                            .py_3()
+                            .px_4()
+                            .bg(p.select)
+                            .text_color(p.selected_text)
+                            .border(p.width())
+                            .border_color(p.border)
+                            .rounded(p.radius())
+                            .shadow(p.offset(3.))
+                            .text_center()
+                            .text_2xl()
+                            .font_family("JetBrains Mono")
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .child(attempt.code.clone()),
+                    )
+                    .child(p.muted(
+                        "Match this code and use the same account in both prompts. If accounts differ, cancel and retry in the matching browser profile.",
+                    ));
             }
-            return panel.child(self.button("cancel-login", "Cancel sign-in", false, cx));
+            return panel.child(self.subtle_button("cancel-login", "Cancel sign-in", cx));
         }
         if self.locked {
-            return panel.child(title("Kitpass is locked")).child(self.button(
-                "home",
-                "Unlock Kitpass",
-                true,
-                cx,
-            ));
+            return panel
+                .child(title("Kitpass is locked"))
+                .child(p.muted("Your Kitshn session stays signed in."))
+                .child(self.button("home", "Unlock Kitpass", true, cx));
         }
         if self.busy {
-            return panel.child(title("Checking Kitshn…"));
+            return panel.child(
+                row()
+                    .gap_2()
+                    .child(IconName::LoaderCircle)
+                    .child(title("Checking Kitshn…")),
+            );
         }
         if self.auth == "login" {
             panel = panel
@@ -112,88 +149,176 @@ impl Kitpass {
         } else {
             panel = panel.child(title("Kitshn unavailable"));
         }
-        panel.child(self.button("home", "Check again", false, cx))
+        panel.child(self.subtle_button("home", "Check again", cx))
     }
     fn chrome_panel(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let linked = &self.directory;
         let current = linked["current"] == true;
-        let mut panel = p.card().w(px(470.)).gap_3().child(title("Link Chrome"));
+        let status_badge = if linked["linked"] == true {
+            if current {
+                let label = if linked["secrets"] == true {
+                    if linked["values"] == true {
+                        "Linked · Secrets & values"
+                    } else {
+                        "Linked · Secrets only"
+                    }
+                } else {
+                    "Linked · Vault only"
+                };
+                p.badge(label, p.stickers[1], rgb(0).into())
+            } else {
+                p.badge("Relink needed", p.stickers[2], rgb(0).into())
+            }
+        } else {
+            p.badge("Not linked", p.raised, p.muted)
+        };
+        let mut panel = p
+            .card()
+            .w(px(500.))
+            .gap_3()
+            .child(
+                row()
+                    .justify_between()
+                    .child(title("Link Chrome"))
+                    .child(status_badge),
+            );
         if linked["vault"] == true
             && let Some(name) = linked["vaultLabel"].as_str()
         {
-            panel = panel.child(p.muted(format!("Vault · {name}")));
+            panel = panel.child(p.muted(format!("Connected vault · {name}")));
         }
-        if linked["linked"] == true {
-            panel = panel
-                .child(p.muted(if linked["current"] == true {
-                    if linked["secrets"] == true {
-                        if linked["values"] == true {
-                            "Linked · Secrets and values"
-                        } else {
-                            "Linked · Secrets only"
-                        }
-                    } else {
-                        "Linked · Vault only"
-                    }
-                } else {
-                    "Connection changed. Link the extension again."
-                }))
-                .child(self.button("chrome-unlink", "Unlink Chrome", false, cx));
+        if linked["linked"] == true && !current {
+            panel = panel.child(p.muted("Connection changed. Link the extension again."));
         }
         if linked["suggested"].is_string() {
-            panel = panel
-                .child(p.muted("Open chrome://extensions. Enable Developer mode and choose Load unpacked for the Kitpass folder."))
-                .child(row().gap_2()
-                    .child(self.button("copy-extension-path", "Copy folder path", false, cx))
-                    .child(self.button("manual-extension", "Use another folder", false, cx)));
-        } else if !current {
-            panel = panel
-                .child(p.muted("In the Kitpass extension, open “Need a link ID?” and copy the ID. Paste it here."))
-                .child(self.input("Extension link ID"));
-        }
-        panel = panel
-            .child(p.muted(if linked["vault"] == true {
-                "Chrome can use logins in this vault. You can also let it read items across cards and edit items in this vault."
-            } else {
-                "Choose a vault or allow access to secrets and values across cards."
-            }))
-            .child(
-                p.button(
-                    "opt-in",
-                    "Allow secrets and values",
-                    "Read secrets and values across cards. Only this vault accepts edits.",
-                    if self.proof { Tone::On } else { Tone::Default },
-                    cx,
-                )
-                .toggled(self.proof)
-                .on_click(cx.listener(|v, _, _, cx| {
-                    if !v.busy {
-                        v.proof = !v.proof;
-                        cx.notify()
-                    }
-                })),
+            panel = panel.child(
+                p.surface().bg(p.raised).p_3().child(
+                    column()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .child("1. Load extension in Chrome"),
+                        )
+                        .child(p.muted(
+                            "Open chrome://extensions, enable Developer mode, and choose Load unpacked for the Kitpass folder.",
+                        ))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(
+                                    self.button(
+                                        "copy-extension-path",
+                                        "Copy folder path",
+                                        false,
+                                        cx,
+                                    )
+                                    .icon(IconName::Copy),
+                                )
+                                .child(self.subtle_button(
+                                    "manual-extension",
+                                    "Use another folder",
+                                    cx,
+                                )),
+                        ),
+                ),
             );
-        if (linked["vault"] == true || self.proof)
-            && (!current || self.proof != (linked["values"] == true))
-        {
-            panel = panel.child(self.button(
-                "chrome-link",
-                if current {
-                    "Update access"
-                } else if linked["linked"] == true {
-                    "Replace link"
-                } else {
-                    "Link extension"
-                },
-                true,
-                cx,
-            ));
+        } else if !current {
+            panel = panel.child(
+                p.surface().bg(p.raised).p_3().child(
+                    column()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .child("1. Copy extension link ID"),
+                        )
+                        .child(p.muted(
+                            "In the Kitpass extension, open “Need a link ID?” and paste the ID below.",
+                        ))
+                        .child(self.input("Extension link ID")),
+                ),
+            );
+        }
+        panel = panel.child(
+            p.surface().bg(p.raised).p_3().child(
+                column()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .child(if current {
+                                "Permissions"
+                            } else {
+                                "2. Choose permissions"
+                            }),
+                    )
+                    .child(
+                        p.button(
+                            "opt-in",
+                            "Allow secrets and values",
+                            "Read secrets and values across cards. Only this vault accepts edits.",
+                            if self.proof { Tone::On } else { Tone::Default },
+                            cx,
+                        )
+                        .icon(if self.proof {
+                            IconName::Check
+                        } else {
+                            IconName::Square
+                        })
+                        .toggled(self.proof)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if !v.busy {
+                                v.proof = !v.proof;
+                                cx.notify()
+                            }
+                        })),
+                    )
+                    .child(p.muted(if linked["vault"] == true {
+                        "Chrome can use logins in this vault. Turn this on to also search items across cards and fill ordinary fields."
+                    } else {
+                        "Turn this on to browse secrets and fill fields without a login vault, or connect a vault first."
+                    })),
+            ),
+        );
+        let can_link = linked["vault"] == true || self.proof;
+        let show_action = !current || self.proof != (linked["values"] == true);
+        if show_action {
+            let label = if current {
+                "Update access"
+            } else if linked["linked"] == true {
+                "Replace link"
+            } else {
+                "Link extension"
+            };
+            panel = panel.child(
+                self.button("chrome-link", label, true, cx)
+                    .disabled(!can_link || self.busy)
+                    .when(!can_link || self.busy, |b| b.opacity(0.45)),
+            );
         }
         if current {
             panel = panel.child(p.muted("To use a different extension, unlink this one first."));
         }
-        panel.child(self.button("back-home", "Back", false, cx))
+        let mut footer = row().justify_between();
+        footer = footer.child(self.subtle_button("back-home", "Back", cx));
+        if linked["linked"] == true {
+            footer = footer.child(
+                p.button(
+                    "chrome-unlink",
+                    "Unlink Chrome",
+                    "Remove the Chrome native messaging link.",
+                    Tone::Danger,
+                    cx,
+                )
+                .on_click(cx.listener(|v, _, w, cx| v.perform("chrome-unlink", w, cx))),
+            );
+        }
+        panel.child(footer)
     }
 }
 
@@ -221,6 +346,7 @@ impl Kitpass {
                                         if selected { Tone::On } else { Tone::Default },
                                         cx,
                                     )
+                                    .when(selected, |b| b.icon(IconName::Check))
                                     .on_click(cx.listener(
                                         move |v, _, _, cx| {
                                             if !v.busy {
@@ -272,9 +398,10 @@ impl Kitpass {
         panel = panel.child(self.input("Vault name")).child(p.muted(
             "Kitpass creates an empty card. Review access on the next screen before you connect.",
         ));
-        if !self.selected.is_empty() {
-            panel = panel.child(self.button("create-vault", "Create empty vault", true, cx));
-        }
-        panel
+        panel.child(
+            self.button("create-vault", "Create empty vault", true, cx)
+                .disabled(self.selected.is_empty() || self.busy)
+                .when(self.selected.is_empty() || self.busy, |b| b.opacity(0.45)),
+        )
     }
 }

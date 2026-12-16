@@ -185,6 +185,8 @@ export async function desktop() {
           scope: input.scope,
           account: input.account,
         });
+        if (action === "copy-user")
+          check(item.username, "This login has no username.");
         return { copy: action === "copy" ? item.password : item.username };
       }
       const state =
@@ -411,13 +413,20 @@ export async function desktop() {
     }
     if (action === "detail") return { detail: entry };
     if (action === "copy") return { copy: entry!.password };
+    if (action === "copy-user") {
+      check(entry!.username, "This login has no username.");
+      return { copy: entry!.username };
+    }
     const next = items.filter((e) => e !== entry);
     if (action === "save") {
       check(!id || entry, "Refresh this login.");
       const updated = login({
         ...input.entry,
         id: entry?.id ?? (managed ? loginId() : crypto.randomUUID()),
-        favorite: entry?.favorite ?? false,
+        favorite:
+          typeof input.entry.favorite === "boolean"
+            ? input.entry.favorite
+            : (entry?.favorite ?? false),
       });
       return { ...(await commit([...next, updated])), selected: updated.id };
     }

@@ -69,6 +69,7 @@ impl Appearance {
         let ink = self.theme == "ink";
         let p = Palette {
             ink,
+            dark: mode.is_dark(),
             canvas: color("canvas"),
             dots: color("dots"),
             surface: color("surface"),
@@ -120,6 +121,7 @@ impl Appearance {
 #[derive(Clone, Copy)]
 struct Palette {
     ink: bool,
+    dark: bool,
     canvas: Hsla,
     dots: Hsla,
     surface: Hsla,
@@ -191,6 +193,27 @@ impl Palette {
             .py_1()
             .child(s.into())
     }
+    fn badge(self, s: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
+        div()
+            .flex_none()
+            .text_xs()
+            .font_weight(FontWeight::EXTRA_BOLD)
+            .rounded(px(4.))
+            .bg(bg)
+            .text_color(fg)
+            .border_1()
+            .border_color(self.border)
+            .px(px(6.))
+            .py(px(1.))
+            .child(s.into())
+    }
+    fn divider(self) -> Div {
+        div()
+            .w_full()
+            .h(px(1.))
+            .my_1()
+            .bg(self.border.opacity(0.22))
+    }
     fn button(
         self,
         id: impl Into<ElementId>,
@@ -201,31 +224,56 @@ impl Palette {
     ) -> Button {
         let (bg, fg) = match tone {
             Tone::Action => (self.accent, self.accent_text),
+            Tone::OnSelect => {
+                if self.dark {
+                    if self.ink {
+                        (self.stickers[2], rgb(0).into())
+                    } else {
+                        (self.canvas, self.text)
+                    }
+                } else {
+                    (self.accent, self.accent_text)
+                }
+            }
             Tone::Selected => (self.select, self.selected_text),
             Tone::On => (self.toggle, rgb(0).into()),
             Tone::Danger => (self.error_bg, self.error),
+            Tone::Subtle => (self.raised, self.text),
             Tone::Default => (self.surface, self.text),
+        };
+        let border = if matches!(tone, Tone::OnSelect) && self.dark && self.ink {
+            self.canvas
+        } else {
+            self.border
+        };
+        let shadow = if matches!(tone, Tone::Subtle) {
+            self.offset(2.)
+        } else if matches!(tone, Tone::OnSelect) && self.dark && self.ink {
+            vec![BoxShadow::new(px(3.), px(3.), self.canvas)]
+        } else {
+            self.offset(3.)
         };
         let style = ButtonCustomVariant::new(cx)
             .color(bg)
             .foreground(fg)
-            .hover(if matches!(tone, Tone::Default) {
-                self.raised
-            } else {
-                bg
+            .hover(match tone {
+                Tone::Default => self.raised,
+                Tone::Subtle => self.surface,
+                _ => bg,
             })
             .active(bg);
         Button::new(id)
-            .label(label)
+            .when(!label.is_empty(), |b| b.label(label))
             .custom(style)
             .bg(bg)
             .text_color(fg)
             .rounded(self.radius())
             .border(self.width())
-            .border_color(self.border)
+            .border_color(border)
             .font_weight(FontWeight::BOLD)
             .h(px(38.))
-            .shadow(self.offset(3.))
+            .when(label.is_empty(), |b| b.w(px(38.)).px_0())
+            .shadow(shadow)
             .tooltip(tip)
             .tooltip_show_delay(Duration::from_millis(300))
     }
@@ -236,6 +284,7 @@ impl Palette {
         label: &'static str,
         tip: &'static str,
         selected: bool,
+        count: Option<usize>,
         cx: &App,
     ) -> Button {
         let (bg, fg) = if selected {
@@ -254,15 +303,34 @@ impl Palette {
             .rounded(self.radius())
             .text_color(fg)
             .bg(bg)
-            .h(px(38.))
+            .h(px(36.))
             .border(self.width())
             .border_color(if selected { self.border } else { self.raised })
             .child(
                 row()
                     .flex_1()
+                    .min_w_0()
                     .gap_2()
                     .child(icon)
-                    .child(div().font_weight(FontWeight::BOLD).child(label)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::BOLD)
+                            .child(label),
+                    )
+                    .when_some(count.filter(|&n| n > 0), |d, n| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .font_family("JetBrains Mono")
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if selected { fg } else { self.muted })
+                                .child(n.to_string()),
+                        )
+                    }),
             )
             .tooltip(tip)
             .tooltip_show_delay(Duration::from_millis(300))
@@ -294,7 +362,9 @@ impl Palette {
 }
 enum Tone {
     Default,
+    Subtle,
     Action,
+    OnSelect,
     Selected,
     On,
     Danger,

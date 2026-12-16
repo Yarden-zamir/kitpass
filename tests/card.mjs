@@ -2179,6 +2179,17 @@ exec '${executable}' "$@"
           );
           await click("Request & copy");
           await wait("Waiting for Kitshn approval");
+          const noticeBox = await full
+            .locator(".finder .notice.pending")
+            .boundingBox();
+          const cardBox = await full.locator(".finder-content").boundingBox();
+          assert(
+            noticeBox &&
+              cardBox &&
+              noticeBox.x >= cardBox.x &&
+              noticeBox.x + noticeBox.width <= cardBox.x + cardBox.width,
+            "Finder notice must stay inside the finder card",
+          );
           await shot("catalog-ask");
           approved = true;
           await click("Request & copy");
@@ -2710,6 +2721,12 @@ exec '${executable}' "$@"
           await page.close();
           await full.bringToFront();
           await full.locator("input[type=search]").fill("Test login");
+          await full.locator("input[type=search]").press("Escape");
+          assert.equal(
+            await full.locator("input[type=search]").inputValue(),
+            "",
+          );
+          await full.locator("input[type=search]").fill("Test login");
           await click("Edit");
           await wait("Edit login");
           await full.locator("input[type=password]").fill("changed-value");
@@ -2717,6 +2734,12 @@ exec '${executable}' "$@"
           await wait("Vault updated");
           const newId = (await cli(["search"], ["Test login"])).split(" ")[0];
           assert((await cli(["get", newId])) === "changed-value");
+          await full.locator("input[type=search]").fill("Test login");
+          await full.locator("input[type=search]").press("Escape");
+          assert.equal(
+            await full.locator("input[type=search]").inputValue(),
+            "",
+          );
           await full.locator("input[type=search]").fill("Test login");
           await click("Edit");
           await wait("Edit login");
@@ -2730,6 +2753,12 @@ exec '${executable}' "$@"
           await click("Unlock Kitpass");
           await click("Open vault");
           await wait("Test login");
+          await full.locator("input[type=search]").fill("Test login");
+          await full.locator("input[type=search]").press("Escape");
+          assert.equal(
+            await full.locator("input[type=search]").inputValue(),
+            "",
+          );
           await full.locator("input[type=search]").fill("Test login");
           await click("Edit");
           await click("Delete");

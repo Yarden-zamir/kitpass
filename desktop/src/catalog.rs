@@ -92,16 +92,45 @@ impl Kitpass {
         }
     }
     fn filter_items(&mut self, filter: Filter, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.expire(w, cx) || self.screen != Secrets {
+        if self.busy || self.expire(w, cx) {
             return;
         }
         self.activity = Instant::now();
         self.finder.filter = filter;
-        self.finder.reset();
         self.auth.clear();
         self.notice.clear();
+        if self.screen != Secrets {
+            if self.session["managed"] == true && self.directory["vaults"].is_array() {
+                self.show(Secrets, w, cx);
+            }
+            return;
+        }
+        self.finder.reset();
         self.focus_search(w, cx);
         cx.notify();
+    }
+    fn filter_count(&self, filter: Filter) -> usize {
+        let entries = rows(&self.directory["entries"]);
+        let vaults = rows(&self.directory["vaults"]);
+        let requests = rows(&self.directory["requests"]);
+        let logins = if self.session["managed"] == true && self.can_manage_logins() {
+            rows(&self.session["items"]).len()
+        } else {
+            0
+        };
+        match filter {
+            Filter::All => {
+                let extra_vaults = vaults
+                    .iter()
+                    .filter(|v| v["connected"] != true || self.session.is_null())
+                    .count();
+                logins + entries.len() + extra_vaults
+            }
+            Filter::Secrets => entries.iter().filter(|e| e["kind"] == "secret").count(),
+            Filter::Values => entries.iter().filter(|e| e["kind"] == "value").count(),
+            Filter::Vaults => vaults.len(),
+            Filter::Access => requests.len(),
+        }
     }
     fn hits(&self, cx: &App) -> Vec<Hit> {
         let Some(field) = self.search_field() else {
@@ -359,7 +388,7 @@ impl Kitpass {
     fn finder_row(&self, hit: Hit, index: usize, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let active = self.finder.cursor == Some(index);
-        let (name, context, kind, color) = match hit {
+        let (name, context, kind, color, mono) = match hit {
             Hit::Login(i) => {
                 let e = &self.session["items"][i];
                 (
@@ -371,6 +400,7 @@ impl Kitpass {
                         .join("  ·  "),
                     "Login",
                     2,
+                    false,
                 )
             }
             Hit::Vault(i) => {
@@ -379,20 +409,29 @@ impl Kitpass {
                 if v["owner"] == true && !rows(&v["audience"]).is_empty() {
                     details.push_str(&format!("  ·  Control · {}", names(&v["audience"])));
                 }
-                (text(&v["name"]), details, "Vault", 2)
+                (text(&v["name"]), details, "Vault", 2, false)
             }
             Hit::Request(i) => {
                 let card = &self.directory["requests"][i];
-                (text(&card["card"]), text(&card["room"]), "Card", 2)
+                (text(&card["card"]), text(&card["room"]), "Card", 2, false)
             }
             Hit::Item(i) => {
                 let e = &self.directory["entries"][i];
                 let value = e["kind"] == "value";
+                let mut path = card_path(e);
+                match e["access"].as_str() {
+                    Some("Ask") => path.push_str("  ·  Approval needed"),
+                    Some("View only") => path.push_str("  ·  View only"),
+                    Some("Passkey") => path.push_str("  ·  Passkey"),
+                    Some("Passkey + Ask") => path.push_str("  ·  Passkey & approval"),
+                    _ => {}
+                }
                 (
                     text(&e["key"]),
-                    card_path(e),
+                    path,
                     if value { "Value" } else { "Secret" },
                     if value { 1 } else { 0 },
+                    true,
                 )
             }
         };
@@ -411,19 +450,31 @@ impl Kitpass {
         } else {
             context
         };
-        let mut entry = p
-            .surface()
-            .flex()
-            .items_center()
+        let row_body = row()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .gap_2()
-            .px_3()
-            .h(px(60.))
-            .when(active, |s| {
-                s.bg(p.select)
-                    .text_color(p.selected_text)
-                    .border_l_8()
-                    .pl(px(7.))
+            .cursor_pointer()
+            .id(("row", index))
+            .tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(summary.clone()).build(w, cx)
             })
+            .tooltip_show_delay(Duration::from_millis(300))
+            .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
+                if v.busy || v.expire(w, cx) {
+                    return;
+                }
+                v.activity = Instant::now();
+                v.finder.select(index);
+                v.clear_notice();
+                if e.click_count() >= 2 {
+                    v.activate_hit(hit, w, cx);
+                } else {
+                    v.focus_search(w, cx);
+                    cx.notify();
+                }
+            }))
             .when(self.screen == Secrets, |s| {
                 s.child(p.sticker(kind, color).text_sm().w(px(76.)))
             })
@@ -432,15 +483,11 @@ impl Kitpass {
                     .gap_0()
                     .flex_1()
                     .min_w_0()
-                    .id(("summary", index))
-                    .tooltip(move |w, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(summary.clone()).build(w, cx)
-                    })
-                    .tooltip_show_delay(Duration::from_millis(300))
                     .child(
                         div()
                             .line_height(px(23.))
                             .font_weight(FontWeight::EXTRA_BOLD)
+                            .when(mono, |d| d.font_family("JetBrains Mono").text_base())
                             .truncate()
                             .child(name.clone()),
                     )
@@ -451,6 +498,21 @@ impl Kitpass {
                             .when(active, |d| d.text_color(p.selected_text)),
                     ),
             );
+        let mut entry = p
+            .surface()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px_3()
+            .h(px(60.))
+            .when(!active, |s| s.hover(|h| h.bg(p.raised)))
+            .when(active, |s| {
+                s.bg(p.select)
+                    .text_color(p.selected_text)
+                    .border_l_8()
+                    .pl(px(7.))
+            })
+            .child(row_body);
         if let Hit::Item(i) = hit
             && rows(&self.directory["destinations"])
                 .iter()
@@ -461,7 +523,7 @@ impl Kitpass {
                     ("edit-item", index),
                     "Edit",
                     "Replace or delete this Kitshn item.",
-                    Tone::Default,
+                    Tone::Subtle,
                     cx,
                 )
                 .accessibility_label(format!("Edit {name}"))
@@ -471,67 +533,124 @@ impl Kitpass {
         if let Hit::Login(i) = hit {
             let item = &self.session["items"][i];
             let favorite = item["favorite"] == true;
-            for (action, verb, hint) in [
-                (
-                    "favorite",
-                    if favorite { "★" } else { "☆" },
-                    if favorite {
-                        "Remove from favorites"
-                    } else {
-                        "Add to favorites"
-                    },
-                ),
-                ("recipients", "Share", "Share this login"),
-                ("detail", "Edit", "Edit this login"),
-            ] {
-                if (action == "recipients" && !self.sharing)
-                    || (self.screen == Secrets && action != "detail")
-                {
-                    continue;
-                }
-                let id = text(&item["id"]);
+            let has_user = !text(&item["username"]).is_empty();
+            let id = text(&item["id"]);
+            if has_user {
+                let user_id = id.clone();
                 entry = entry.child(
                     p.button(
-                        (action, index),
-                        verb,
-                        hint,
-                        if action == "favorite" && favorite {
-                            Tone::On
-                        } else {
-                            Tone::Default
-                        },
+                        ("copy-user", index),
+                        "",
+                        "Copy username (⇧↵).",
+                        Tone::Subtle,
                         cx,
                     )
-                    .accessibility_label(format!("{hint} · {name}"))
-                    .when(action == "favorite", |b| b.toggled(favorite))
+                    .icon(IconName::User)
+                    .accessibility_label(format!("Copy username · {name}"))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         if !v.busy {
-                            v.selected = id.clone();
-                            v.perform(action, w, cx)
+                            v.finder.select(index);
+                            v.selected = user_id.clone();
+                            v.perform("copy-user", w, cx)
                         }
                     })),
                 );
             }
-        }
-        div().h(px(66.)).pr_1().child(
-            entry.child(
+            if self.screen != Secrets {
+                let fav_id = id.clone();
+                entry = entry.child(
+                    p.button(
+                        ("favorite", index),
+                        "",
+                        if favorite {
+                            "Remove from favorites"
+                        } else {
+                            "Add to favorites"
+                        },
+                        if favorite { Tone::On } else { Tone::Subtle },
+                        cx,
+                    )
+                    .icon(if favorite {
+                        IconName::StarFill
+                    } else {
+                        IconName::Star
+                    })
+                    .accessibility_label(format!(
+                        "{} · {name}",
+                        if favorite {
+                            "Remove from favorites"
+                        } else {
+                            "Add to favorites"
+                        }
+                    ))
+                    .toggled(favorite)
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if !v.busy {
+                            v.selected = fav_id.clone();
+                            v.perform("favorite", w, cx)
+                        }
+                    })),
+                );
+                if self.sharing {
+                    let share_id = id.clone();
+                    entry = entry.child(
+                        p.button(
+                            ("recipients", index),
+                            "Share",
+                            "Share this login",
+                            Tone::Subtle,
+                            cx,
+                        )
+                        .px(px(10.))
+                        .accessibility_label(format!("Share this login · {name}"))
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if !v.busy {
+                                v.selected = share_id.clone();
+                                v.perform("recipients", w, cx)
+                            }
+                        })),
+                    );
+                }
+            }
+            entry = entry.child(
                 p.button(
-                    ("use", index),
-                    label,
-                    hint,
-                    if active { Tone::Action } else { Tone::Default },
+                    ("detail", index),
+                    "Edit",
+                    "Edit this login",
+                    Tone::Subtle,
                     cx,
                 )
-                .accessibility_label(accessible)
+                .px(px(10.))
+                .accessibility_label(format!("Edit this login · {name}"))
                 .on_click(cx.listener(move |v, _, w, cx| {
-                    v.finder.select(index);
-                    v.activate_hit(hit, w, cx)
+                    if !v.busy {
+                        v.selected = id.clone();
+                        v.perform("detail", w, cx)
+                    }
                 })),
-            ),
-        )
+            );
+        }
+        let mut primary_btn = p
+            .button(
+                ("use", index),
+                label,
+                hint,
+                if active { Tone::OnSelect } else { Tone::Default },
+                cx,
+            )
+            .px(px(12.))
+            .accessibility_label(accessible)
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.finder.select(index);
+                v.activate_hit(hit, w, cx)
+            }));
+        if matches!(label, "Copy" | "Copy password") {
+            primary_btn = primary_btn.icon(IconName::Copy);
+        }
+        div().h(px(66.)).pr_1().child(entry.child(primary_btn))
     }
 
-    fn finder_panel(&self, cx: &Context<Self>) -> Div {
+    fn finder_panel(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let Some(field) = self.search_field() else {
             return p
@@ -604,6 +723,9 @@ impl Kitpass {
                 .cleanable(true)
                 .bg(p.surface)
                 .border(p.width())
+                .when(cfg!(target_os = "macos"), |i| {
+                    i.font_family(".SystemUIFont")
+                })
                 .h(px(46.)),
         );
         let hits = self.hits(cx);
@@ -623,11 +745,11 @@ impl Kitpass {
                 panel = panel.child(p.muted("These cards need more access to show key names. Send any copied request to the card owner."));
             }
         }
-        if self.busy || !self.notice.is_empty() {
-            panel = panel.child(self.feedback());
-        }
         if !logins && self.directory["unlock"] == true && self.finder.filter != Filter::Access {
             if hits.is_empty() {
+                if self.busy || !self.notice.is_empty() {
+                    panel = panel.child(self.feedback(cx));
+                }
                 if self.busy {
                     return panel;
                 }
@@ -650,13 +772,27 @@ impl Kitpass {
                 );
             }
             panel = panel.child(
-                row()
-                    .justify_between()
-                    .child(p.muted("Some items need a passkey."))
-                    .child(self.button("confirm-access", "Use passkey", false, cx)),
+                p.surface()
+                    .bg(p.raised)
+                    .px_3()
+                    .py_2()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(IconName::Info)
+                                    .child(p.muted("Some items need a passkey.")),
+                            )
+                            .child(self.button("confirm-access", "Use passkey", false, cx)),
+                    ),
             );
         }
         if hits.is_empty() {
+            if self.busy || !self.notice.is_empty() {
+                panel = panel.child(self.feedback(cx));
+            }
             if home && self.directory["unavailable"] == true {
                 return panel;
             }
@@ -670,44 +806,54 @@ impl Kitpass {
             return panel;
         }
         let count = hits.len();
-        let use_label = self
-            .finder
-            .cursor
-            .and_then(|i| hits.get(i))
-            .map(|&hit| format!("↵  {}      ", self.hit_action(hit).0))
-            .unwrap_or_default();
-        panel
-            .child(
-                uniform_list(
-                    "finder",
-                    count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| {
-                        range
-                            .map(|i| this.finder_row(hits[i], i, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.finder.scroll)
-                .flex_1()
-                .min_h_0()
-                .w_full(),
+        let wide = w.viewport_size().width >= px(920.);
+        let active_hit = self.finder.cursor.and_then(|i| hits.get(i)).copied();
+        let mut hints = vec!["↑ ↓  Choose".to_owned()];
+        if let Some(hit) = active_hit {
+            hints.push(format!("↵  {}", self.hit_action(hit).0));
+            if let Hit::Login(i) = hit
+                && !text(&self.session["items"][i]["username"]).is_empty()
+            {
+                hints.push("⇧↵  Copy user".into());
+            }
+        }
+        if wide || hints.len() < 3 {
+            hints.push(format!(
+                "{}  Search",
+                if cfg!(target_os = "macos") {
+                    "⌘K"
+                } else {
+                    "Ctrl K"
+                }
+            ));
+        }
+        panel = panel.child(
+            uniform_list(
+                "finder",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| {
+                    range
+                        .map(|i| this.finder_row(hits[i], i, cx))
+                        .collect::<Vec<_>>()
+                }),
             )
-            .child(
-                row()
-                    .justify_between()
-                    .child(p.muted(format!(
-                        "{count} {}",
-                        if count == 1 { "result" } else { "results" }
-                    )))
-                    .child(p.muted(format!(
-                        "↑ ↓  Choose      {use_label}{}  Search",
-                        if cfg!(target_os = "macos") {
-                            "⌘K"
-                        } else {
-                            "Ctrl K"
-                        }
-                    ))),
-            )
+            .track_scroll(&self.finder.scroll)
+            .flex_1()
+            .min_h_0()
+            .w_full(),
+        );
+        if self.busy || !self.notice.is_empty() {
+            panel = panel.child(self.feedback(cx));
+        }
+        panel.child(
+            row()
+                .justify_between()
+                .child(p.muted(format!(
+                    "{count} {}",
+                    if count == 1 { "result" } else { "results" }
+                )))
+                .child(p.muted(hints.join("    "))),
+        )
     }
 
     fn passkey_account(&self) -> String {
@@ -777,17 +923,17 @@ impl Kitpass {
             .child(title(heading))
             .child(p.muted(hint))
             .when(query, |s| {
-                s.child(self.button("clear-search", "Clear search", false, cx))
+                s.child(row().child(self.button("clear-search", "Clear search", false, cx)))
             })
             .when(!query && self.screen == Favorites, |s| {
-                s.child(self.button("vault", "View logins", false, cx))
+                s.child(row().child(self.button("vault", "View logins", false, cx)))
             })
             .when(
                 !query
                     && home
                     && self.finder.filter == Filter::All
                     && rows(&self.directory["destinations"]).is_empty(),
-                |s| s.child(self.button("rooms", "New vault", true, cx)),
+                |s| s.child(row().child(self.button("rooms", "New vault", true, cx))),
             )
     }
     fn finder_nav(&self, cx: &Context<Self>) -> Div {
@@ -823,25 +969,24 @@ impl Kitpass {
             if filter == Filter::Access && rows(&self.directory["requests"]).is_empty() {
                 continue;
             }
-            let selected = self.finder.filter == filter;
+            let selected = self.screen == Secrets && self.finder.filter == filter;
+            let count = self.filter_count(filter);
             panel = panel.child(
-                p.navigation(filter.label(), icon, filter.label(), hint, selected, cx)
-                    .toggled(selected)
-                    .on_click(cx.listener(move |v, _, w, cx| v.filter_items(filter, w, cx))),
+                p.navigation(
+                    filter.label(),
+                    icon,
+                    filter.label(),
+                    hint,
+                    selected,
+                    Some(count),
+                    cx,
+                )
+                .toggled(selected)
+                .on_click(cx.listener(move |v, _, w, cx| v.filter_items(filter, w, cx))),
             );
         }
         if self.session["managed"] == true {
-            panel = panel
-                .child(
-                    p.muted(text(&self.session["name"]))
-                        .font_weight(FontWeight::BOLD)
-                        .truncate()
-                        .mt_3(),
-                )
-                .child(self.nav("vault", IconName::FolderOpen, "Logins", false, cx));
-            if self.can_manage_logins() {
-                panel = panel.child(self.nav("stars", IconName::Star, "Favorites", false, cx));
-            }
+            panel = panel.child(self.vault_nav(cx));
         }
         panel
     }
@@ -897,6 +1042,8 @@ impl Kitpass {
         self.activity = Instant::now();
         self.finder.plain = plain;
         // A secret must never survive a switch to plain text, even in undo history.
+        let key_value = self.read("Key name", cx);
+        self.field("Key name", key_value, false, w, cx);
         self.field("Content", String::new(), !plain, w, cx);
         let next = if self.read("Key name", cx).is_empty() {
             "Key name"
@@ -1047,13 +1194,11 @@ impl Kitpass {
                         cx,
                     ))
                 })
-                .when(self.finder.plain, |s| {
-                    s.child(p.muted(if cfg!(target_os = "macos") {
-                        "⌘S to save"
-                    } else {
-                        "Ctrl S to save"
-                    }))
-                }),
+                .child(p.muted(if cfg!(target_os = "macos") {
+                    "⌘S to save"
+                } else {
+                    "Ctrl S to save"
+                })),
         )
         .when(editing, |form| {
             form.child(p.muted("Delete also removes the preview override."))
