@@ -193,6 +193,85 @@ async function checkChromeFolder() {
   assert.equal(status().extension, alternate);
   assert.equal(unlink(manual).chrome.suggested, id);
   assert(!existsSync(host));
+  // Multi-browser linking: installed Chrome Canary and Chromium-family browsers
+  // receive identical manifests, drift marks the link stale, symlinks are ignored,
+  // and unlink removes every browser registration.
+  const canaryDir = join(library, "Google/Chrome Canary");
+  const canaryHost = join(
+    canaryDir,
+    "NativeMessagingHosts/com.kitshn.kitpass.json",
+  );
+  const braveDir = join(library, "BraveSoftware/Brave-Browser");
+  const braveHost = join(
+    braveDir,
+    "NativeMessagingHosts/com.kitshn.kitpass.json",
+  );
+  const symlinkedEdge = join(library, "Microsoft Edge");
+  const decoy = join(root, "decoy-browser");
+  mkdirSync(canaryDir, { recursive: true });
+  mkdirSync(decoy, { recursive: true });
+  symlinkSync(decoy, symlinkedEdge);
+  const multiStatus = status();
+  assert.deepEqual(multiStatus.browsers, [
+    "Google Chrome",
+    "Google Chrome Canary",
+  ]);
+  revision = multiStatus.revision;
+  const multiLinked = link().chrome;
+  assert(multiLinked.current && multiLinked.extension === id);
+  assert(existsSync(host) && existsSync(canaryHost));
+  assert.equal(readFileSync(canaryHost, "utf8"), readFileSync(host, "utf8"));
+  assert(!existsSync(join(decoy, "NativeMessagingHosts/com.kitshn.kitpass.json")));
+  if (process.env.KITPASS_CHROME) {
+    const { chromium } = await import("playwright");
+    const context = await chromium.launchPersistentContext(canaryDir, {
+      headless: true,
+      channel: "chromium",
+      env,
+      args: [
+        "--disable-extensions-except=" + folder,
+        "--load-extension=" + folder,
+        "--disable-background-networking",
+      ],
+    });
+    try {
+      const worker =
+        context.serviceWorkers()[0] ??
+        (await context.waitForEvent("serviceworker", { timeout: 10000 }));
+      assert.equal(new URL(worker.url()).host, id);
+      const actual = await worker.evaluate(() =>
+        chrome.runtime.sendNativeMessage("com.kitshn.kitpass", {
+          action: "vault.status",
+        }),
+      );
+      assert.deepEqual(actual, {
+        vault: "next",
+        passkey: false,
+        secrets: false,
+        values: false,
+      });
+      console.log(
+        "Chromium loaded the recognized folder from Chrome Canary profile and reached the bundled host",
+      );
+    } finally {
+      await context.close();
+    }
+  }
+  // Installing another browser later makes the link require relink to cover it.
+  mkdirSync(braveDir, { recursive: true });
+  const drifted = status();
+  assert(drifted.linked && !drifted.current && drifted.suggested === id);
+  assert.deepEqual(drifted.browsers, [
+    "Google Chrome",
+    "Google Chrome Canary",
+    "Brave",
+  ]);
+  revision = drifted.revision;
+  const synced = link().chrome;
+  assert(synced.current && existsSync(braveHost));
+  assert.equal(readFileSync(braveHost, "utf8"), readFileSync(host, "utf8"));
+  assert.equal(unlink(synced).chrome.linked, false);
+  assert(!existsSync(host) && !existsSync(canaryHost) && !existsSync(braveHost));
   console.log(
     "Mac extension folder, consent, file changes and registration checks passed",
   );

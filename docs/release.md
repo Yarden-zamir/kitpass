@@ -1,4 +1,4 @@
-# Kitpass 0.7.2 release checks
+# Kitpass 0.7.3 release checks
 
 **Use sample logins only.** Independent source reviews covered the site and managed designs. The managed review found gaps in desktop and Chrome lock behavior, large backups, restore retries and preview overrides. A second design review found additional problems with one-time approvals, access checks and partial writes. Local tests cover a single approved read, missing fingerprints, deployment changes, preview and capability restrictions, interrupted saves, oversized Chrome backups and restore cancellation. Live policy checks and an independent audit remain open.
 

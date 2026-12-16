@@ -188,8 +188,18 @@ impl Kitpass {
         {
             panel = panel.child(p.muted(format!("Connected vault · {name}")));
         }
+        if let Some(browsers) = linked["browsers"].as_array()
+            && browsers.len() > 1
+        {
+            panel = panel.child(p.muted(format!(
+                "Browsers · {}",
+                browsers.iter().map(text).collect::<Vec<_>>().join(", ")
+            )));
+        }
         if linked["linked"] == true && !current {
-            panel = panel.child(p.muted("Connection changed. Link the extension again."));
+            panel = panel.child(p.muted(
+                "Connection or installed browsers changed. Link the extension again.",
+            ));
         }
         if linked["suggested"].is_string() {
             panel = panel.child(

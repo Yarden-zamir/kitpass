@@ -45,18 +45,68 @@ const registration = managed
     : "Kitpass";
 const withSecrets = registration + " · Kitshn secrets";
 const withItems = registration + " · Kitshn secrets and values";
-function folder() {
+const macBrowsers = [
+  ["Google Chrome", "Library/Application Support/Google/Chrome"],
+  ["Google Chrome Canary", "Library/Application Support/Google/Chrome Canary"],
+  ["Google Chrome Beta", "Library/Application Support/Google/Chrome Beta"],
+  ["Google Chrome Dev", "Library/Application Support/Google/Chrome Dev"],
+  ["Chromium", "Library/Application Support/Chromium"],
+  ["Brave", "Library/Application Support/BraveSoftware/Brave-Browser"],
+  ["Arc", "Library/Application Support/Arc/User Data"],
+  ["Microsoft Edge", "Library/Application Support/Microsoft Edge"],
+  ["Vivaldi", "Library/Application Support/Vivaldi"],
+  ["Opera", "Library/Application Support/com.operasoftware.Opera"],
+] as const;
+const linuxBrowsers = [
+  ["Google Chrome", ".config/google-chrome"],
+  ["Google Chrome Beta", ".config/google-chrome-beta"],
+  ["Google Chrome Unstable", ".config/google-chrome-unstable"],
+  ["Chromium", ".config/chromium"],
+  ["Brave", ".config/BraveSoftware/Brave-Browser"],
+  ["Microsoft Edge", ".config/microsoft-edge"],
+  ["Vivaldi", ".config/vivaldi"],
+  ["Opera", ".config/opera"],
+] as const;
+function realDir(path: string) {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function browserList() {
   check(
     ["darwin", "linux"].includes(process.platform),
     "Chrome linking supports macOS and Linux.",
   );
-  return join(
-    homedir(),
-    process.platform === "darwin"
-      ? "Library/Application Support/Google/Chrome"
-      : ".config/google-chrome",
-    "NativeMessagingHosts",
+  return process.platform === "darwin" ? macBrowsers : linuxBrowsers;
+}
+function folder() {
+  const [, base] = browserList()[0];
+  return join(homedir(), base, "NativeMessagingHosts");
+}
+function browserTargets() {
+  const home = homedir();
+  const list = browserList();
+  const primaryDir = join(home, list[0][1], "NativeMessagingHosts");
+  const targets: { name: string; dir: string }[] = [
+    { name: list[0][0], dir: primaryDir },
+  ];
+  for (const [name, rel] of list.slice(1)) {
+    const root = join(home, rel);
+    const dir = join(root, "NativeMessagingHosts");
+    if (realDir(root) && (!existsSync(dir) || realDir(dir)))
+      targets.push({ name, dir });
+  }
+  return targets;
+}
+function readManifest(file: string): string | null {
+  if (!existsSync(file)) return null;
+  check(
+    lstatSync(file).isFile(),
+    "A different Kitpass installation manages Chrome.",
   );
+  return readFileSync(file, "utf8");
 }
 // Compare only the files in Kitpass's own extension folder. Never inspect a
 // Chrome profile or follow a link out of the folder.
@@ -112,9 +162,10 @@ function installedExtension() {
 const linkChanged = "The vault or Chrome link changed. Open Link Chrome again.";
 export function desktopLink(remove: boolean, revision?: string) {
   if (remove) {
-    const existing = chromeLink();
-    check(existing.linked && existing.revision === revision, linkChanged);
-    unlinkSync(join(folder(), host + ".json"));
+    const existing = inspectLink();
+    check(existing.status.linked && existing.status.revision === revision, linkChanged);
+    for (const state of existing.states)
+      if (state.raw !== null) unlinkSync(state.file);
   }
   const status = chromeLink();
   if (status.current) return status;
@@ -137,7 +188,7 @@ export function install(
     managed || shares || secrets,
     "Choose a vault or allow secrets across cards.",
   );
-  const existing = chromeLink();
+  const { status: existing, states } = inspectLink();
   if (panel) check(panel.revision === existing.revision, linkChanged);
   if (panel?.linkFolder)
     check(
@@ -148,34 +199,52 @@ export function install(
     );
   if (panel?.updateLink)
     check(existing.current && existing.extension === id, linkChanged);
-  const dir = folder();
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(
-    join(dir, host + ".json"),
-    JSON.stringify({
-      name: host,
-      description: values ? withItems : secrets ? withSecrets : registration,
-      path: process.execPath,
-      type: "stdio",
-      allowed_origins: ["chrome-extension://" + id + "/"],
-    }),
-    { mode: 0o600, flag: existing.linked ? "w" : "wx" },
-  );
+  const payload = JSON.stringify({
+    name: host,
+    description: values ? withItems : secrets ? withSecrets : registration,
+    path: process.execPath,
+    type: "stdio",
+    allowed_origins: ["chrome-extension://" + id + "/"],
+  });
+  for (const state of states) {
+    mkdirSync(state.dir, { recursive: true, mode: 0o700 });
+    check(realDir(state.dir), "Cannot write Chrome native messaging host.");
+    writeFileSync(state.file, payload, {
+      mode: 0o600,
+      flag: state.raw !== null ? "w" : "wx",
+    });
+  }
 }
-function chromeLink() {
-  const file = join(folder(), host + ".json");
+function inspectLink() {
+  const states = browserTargets().map((target) => {
+    const file = join(target.dir, host + ".json");
+    return { ...target, file, raw: readManifest(file) };
+  });
   // Capture both the actual registration and the intended destination when
   // the link panel opens. Its caller can still be on a sign-in or site screen.
-  const raw = existsSync(file) ? readFileSync(file, "utf8") : null;
   const revision = createHash("sha256")
-    .update(JSON.stringify([process.execPath, registration, shares, raw]))
+    .update(
+      JSON.stringify([
+        process.execPath,
+        registration,
+        shares,
+        states.map((state) => [state.dir, state.raw]),
+      ]),
+    )
     .digest("hex");
-  if (raw === null) return { linked: false, revision };
-  const entry = JSON.parse(raw);
-  check(
-    entry.name === host && entry.path === process.execPath,
-    "A different Kitpass installation manages Chrome.",
-  );
+  const browsers = states.map((state) => state.name);
+  const present = states.filter((state) => state.raw !== null);
+  if (present.length === 0)
+    return { states, status: { linked: false, revision, browsers } };
+  for (const state of present) {
+    const entry = JSON.parse(state.raw!);
+    check(
+      entry.name === host && entry.path === process.execPath,
+      "A different Kitpass installation manages Chrome.",
+    );
+  }
+  const primary = states[0].raw !== null ? states[0] : present[0];
+  const entry = JSON.parse(primary.raw!);
   const origins = entry.allowed_origins;
   const extension =
     Array.isArray(origins) &&
@@ -183,16 +252,25 @@ function chromeLink() {
     typeof origins[0] === "string"
       ? /^chrome-extension:\/\/([a-p]{32})\/$/.exec(origins[0])?.[1]
       : undefined;
+  const synced = states.every((state) => state.raw === primary.raw);
   return {
-    linked: true,
-    revision,
-    current:
-      !!extension &&
-      [registration, withSecrets, withItems].includes(entry.description),
-    secrets: [withSecrets, withItems].includes(entry.description),
-    values: entry.description === withItems,
-    extension,
+    states,
+    status: {
+      linked: true,
+      revision,
+      current:
+        !!extension &&
+        synced &&
+        [registration, withSecrets, withItems].includes(entry.description),
+      secrets: [withSecrets, withItems].includes(entry.description),
+      values: entry.description === withItems,
+      extension,
+      browsers,
+    },
   };
+}
+function chromeLink() {
+  return inspectLink().status;
 }
 function read(n: number) {
   const buf = Buffer.alloc(n);
@@ -296,9 +374,9 @@ export async function chromeHost(origin: string) {
     !process.stdin.isTTY && !process.stdout.isTTY,
     "Use Chrome native messaging.",
   );
-  const manifest = JSON.parse(
-    readFileSync(join(folder(), host + ".json"), "utf8"),
-  );
+  const rawManifest = readManifest(join(folder(), host + ".json"));
+  check(rawManifest !== null, "Check the Kitpass extension ID.");
+  const manifest = JSON.parse(rawManifest);
   check(
     manifest.allowed_origins?.length === 1 &&
       manifest.allowed_origins[0] === origin &&

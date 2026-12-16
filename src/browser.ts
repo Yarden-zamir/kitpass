@@ -43,7 +43,7 @@ export async function native<T>(
       action: "vault." + action,
       ...fields,
     });
-  } catch {
+  } catch (error) {
     if (
       action !== "status" &&
       action !== "open" &&
@@ -51,6 +51,11 @@ export async function native<T>(
       action !== "home"
     )
       throw new StaleVault("Kitpass disconnected.");
+    const detail = error instanceof Error ? error.message : String(error ?? "");
+    if (/forbidden/i.test(detail))
+      throw new LinkUnavailable(
+        "Check the Chrome link in Kitpass desktop. This extension ID is not authorized — open “Need a link ID?” below if you loaded another folder.",
+      );
     throw new LinkUnavailable("Check the Chrome link in Kitpass desktop.");
   }
   checkActive();

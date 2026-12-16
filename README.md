@@ -119,7 +119,7 @@ The interactive CLI takes one line per prompt. For a multiline plain value, use 
 5. To browse other cards and fill ordinary fields, select **Allow secrets and values**. Choose **Link extension** or **Replace link**.
 6. Return to Chrome and select **Try again**. Pin the extension or press **Alt+Shift+K**.
 
-The default link covers only the selected vault. The optional permission lets the extension read individual secrets and values across cards. It also lets you edit items on the linked private card. Existing secret-only links keep their previous scope. To change a current link, open **Link Chrome**, select **Allow secrets and values**, then select **Update access**. Select **Unlink Chrome** to remove the registration or link a different extension. The CLI equivalents are `kitpass chrome EXTENSION_ID`, `--secrets` for secret reads and `--items` for both types.
+The default link covers only the selected vault. Kitpass registers the native host for Google Chrome and any installed Chrome Canary, Chrome Beta, Chrome Dev, Chromium, Brave, Arc, Edge, Vivaldi or Opera profile on the same user account, and **Unlink Chrome** removes all of them. The optional permission lets the extension read individual secrets and values across cards. It also lets you edit items on the linked private card. Existing secret-only links keep their previous scope. To change a current link, open **Link Chrome**, select **Allow secrets and values**, then select **Update access**. Select **Unlink Chrome** to remove the registration or link a different extension. The CLI equivalents are `kitpass chrome EXTENSION_ID`, `--secrets` for secret reads and `--items` for both types.
 
 ### Fill and save
 
